@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use crate::errors::{ErhLlmError, Result};
 
 #[cfg(feature = "tools")]
 use super::tool::Tool;
@@ -13,7 +13,7 @@ use super::reasoning::ReasoningMode;
 use super::reasoning::split_thinking;
 
 /// Configuration used when loading a Qwen model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QwenConfig {
     /// Path to the GGUF model file on disk.
     pub model_path: PathBuf,
@@ -120,18 +120,20 @@ impl QwenModel {
                 model::{params::LlamaModelParams, LlamaModel},
             };
 
-            let backend = LlamaBackend::init()?;
+            let backend = LlamaBackend::init()
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             let params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers.try_into().unwrap_or(u32::MAX));
-            let inner = LlamaModel::load_from_file(&backend, &config.model_path, &params)?;
-            return Ok(QwenModel { config, inner, backend });
+            let inner = LlamaModel::load_from_file(&backend, &config.model_path, &params)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            Ok(QwenModel { config, inner, backend })
         }
 
         #[cfg(not(feature = "native"))]
         {
             let _ = config;
-            Err(anyhow::anyhow!(
+            Err(ErhLlmError::ConfigError(
                 "qwen-rs: the 'native' feature is required to load a model. \
-                 Rebuild with `--features native` (requires llama.cpp to be installed)."
+                 Rebuild with `--features native` (requires llama.cpp to be installed).".into()
             ))
         }
     }
@@ -161,8 +163,8 @@ impl QwenModel {
             let _ = messages;
             #[cfg(feature = "tools")]
             let _ = tools;
-            return Err(anyhow::anyhow!(
-                "qwen-rs: the 'native' feature is required for inference."
+            return Err(ErhLlmError::ConfigError(
+                "qwen-rs: the 'native' feature is required for inference.".into()
             ));
         }
 
@@ -214,16 +216,19 @@ impl QwenModel {
             .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
             .with_n_threads(self.config.n_threads.try_into().unwrap_or(4));
 
-        let mut ctx = self.inner.new_context(&self.backend, ctx_params)?;
+        let mut ctx = self.inner.new_context(&self.backend, ctx_params)
+            .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
 
-        let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)?;
+        let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)
+            .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
         let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tokens.len() + self.config.max_new_tokens as usize, 1);
 
         for (i, token) in tokens.iter().enumerate() {
             let is_last = i == tokens.len() - 1;
-            batch.add(*token, i as i32, &[0], is_last)?;
+            batch.add(*token, i as i32, &[0], is_last)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
         }
-        ctx.decode(&mut batch)?;
+        ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
 
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;
@@ -245,11 +250,13 @@ impl QwenModel {
                 break;
             }
             #[allow(deprecated)]
-            generated.push_str(&self.inner.token_to_str(token, Special::Tokenize)?);
+            generated.push_str(&self.inner.token_to_str(token, Special::Tokenize)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?);
 
             batch.clear();
-            batch.add(token, n_cur, &[0], true)?;
-            ctx.decode(&mut batch)?;
+            batch.add(token, n_cur, &[0], true)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             n_cur += 1;
 
             if n_cur >= self.config.max_new_tokens as i32 + tokens.len() as i32 {
@@ -280,7 +287,8 @@ impl QwenModel {
         let tools_block = if !tools.is_empty() {
             let tool_jsons: Vec<_> = tools.iter().map(|t: &Tool| t.to_json()).collect();
             format!("\n\n# Tools\n\nYou may call one or more tools. Available tools:\n\n```json\n{}\n```",
-                serde_json::to_string_pretty(&tool_jsons)?)
+                serde_json::to_string_pretty(&tool_jsons)
+                    .map_err(|e| ErhLlmError::ConfigError(e.to_string()))?)
         } else {
             String::new()
         };
@@ -356,9 +364,9 @@ mod tests {
     #[test]
     fn test_load_without_native_fails() {
         let cfg = QwenConfig::new("/tmp/nonexistent.gguf");
-        let result = QwenModel::load(cfg);
+        let _result = QwenModel::load(cfg);
         // Without the `native` feature, loading always returns an error.
         #[cfg(not(feature = "native"))]
-        assert!(result.is_err());
+        assert!(_result.is_err());
     }
 }

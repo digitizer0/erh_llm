@@ -169,3 +169,28 @@ impl MistralConfig {
         self
     }
 }
+
+/// Configuration for creating a native llama-cpp provider instance (e.g. Intel Arc via Vulkan).
+///
+/// Wraps [`crate::qwen::model::QwenConfig`] – use [`NativeConfig::new`] with a path to a
+/// GGUF model file, or build a [`crate::qwen::model::QwenConfig`] directly for full control.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone)]
+pub struct NativeConfig {
+    pub model_config: crate::qwen::model::QwenConfig,
+}
+
+#[cfg(feature = "native")]
+impl NativeConfig {
+    /// Create a config pointing at the given GGUF model file with default parameters.
+    pub fn new(model_path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            model_config: crate::qwen::model::QwenConfig::new(model_path),
+        }
+    }
+
+    /// Use a fully constructed [`QwenConfig`](crate::qwen::model::QwenConfig).
+    pub fn from_qwen_config(model_config: crate::qwen::model::QwenConfig) -> Self {
+        Self { model_config }
+    }
+}

@@ -69,11 +69,12 @@ pub struct ToolCall {
 
 impl ToolCall {
     /// Try to parse a `ToolCall` from the raw JSON string emitted by the model.
-    pub fn from_json_str(s: &str) -> anyhow::Result<Self> {
-        let v: serde_json::Value = serde_json::from_str(s)?;
+    pub fn from_json_str(s: &str) -> crate::errors::Result<Self> {
+        let v: serde_json::Value = serde_json::from_str(s)
+            .map_err(|e| crate::errors::ErhLlmError::ConfigError(e.to_string()))?;
         let name = v["name"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Missing 'name' field in tool call"))?
+            .ok_or_else(|| crate::errors::ErhLlmError::ConfigError("Missing 'name' field in tool call".into()))?
             .to_string();
         let arguments = v["arguments"].clone();
         let id = v["id"]

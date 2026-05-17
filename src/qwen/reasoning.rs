@@ -37,13 +37,12 @@ pub fn split_thinking(response: &str) -> (Option<String>, String) {
     let think_start = "<think>";
     let think_end = "</think>";
 
-    if let Some(start) = response.find(think_start) {
-        if let Some(end) = response.find(think_end) {
+    if let Some(start) = response.find(think_start)
+        && let Some(end) = response.find(think_end) {
             let thinking = response[start + think_start.len()..end].trim().to_string();
             let answer = response[end + think_end.len()..].trim().to_string();
             return (Some(thinking), answer);
         }
-    }
 
     // No thinking block – the full response is the answer.
     (None, response.trim().to_string())

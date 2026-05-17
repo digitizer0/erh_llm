@@ -33,11 +33,11 @@ tokio-util = { version = "0.7", features = ["compat", "io"] }
 schemars = { version = "1.2", optional = true }
 
 # Native LLM support
-llama-cpp-2 = { version = "=0.1.138", optional = true }
-llama-cpp-sys-2 = { version = "=0.1.138", optional = true }
+llama-cpp-2 = { version = "=0.1.146", optional = true }
+llama-cpp-sys-2 = { version = "=0.1.146", optional = true }
 
 [features]
-default = ["tools","cuda"]
+default = ["tools","intel-arc"]
 sqlite_hist = ["rusqlite", "uuid","r2d2", "r2d2_sqlite"]
 mysql_hist = ["mysql"]
 mssql_hist = ["tiberius"]

@@ -62,6 +62,12 @@ pub enum ErhLlmError {
     #[error("I/O error: {0}")]
     IoError(#[from] std::io::Error),
 
+    // ── Native llama-cpp backend errors ────────────────────────────────────
+    /// An error from the native llama-cpp-2 inference backend.
+    #[cfg(feature = "native")]
+    #[error("llama.cpp error: {0}")]
+    NativeError(String),
+
     // ── Generic catch-all ──────────────────────────────────────────────────
     #[error("Unknown error: {0}")]
     Unknown(String),

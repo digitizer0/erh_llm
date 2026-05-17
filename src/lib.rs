@@ -22,6 +22,10 @@ pub mod qwen;
 pub use composer::{ComposedPrompt, PromptComposer};
 pub use errors::{ErhLlmError, Result};
 pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig};
+#[cfg(feature = "native")]
+pub use provider::NativeConfig;
+#[cfg(feature = "native")]
+pub use qwen::model::QwenConfig;
 pub use ollama::{OllamaProvider, ModelOptions};
 #[cfg(feature="anthropic")]
 pub use anthropic::{AnthropicProvider, AnthropicOptions};
@@ -128,6 +132,10 @@ pub enum LLM {
     MistralAI(String),
     /// The Anthropic Claude API. Contains the API key and model config.
     Anthropic(String, ModelConfig),
+    /// A native llama-cpp model running locally (e.g. on Intel Arc via Vulkan).
+    /// Requires the `native` / `intel-arc` feature flag.
+    #[cfg(feature = "native")]
+    Native(crate::qwen::model::QwenConfig),
     /// Placeholder variant for future backends; panics if used.
     Dummy,
 }
@@ -435,6 +443,27 @@ impl Query {
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
             }
+            #[cfg(feature = "native")]
+            LLM::Native(qwen_config) => {
+                use crate::qwen::{
+                    model::QwenModel,
+                    chat::ChatSession,
+                };
+                let history = self.read_history()?;
+                let model = QwenModel::load(qwen_config.clone())?;
+                let mut session = ChatSession::with_system(&system);
+                for h in &history {
+                    session.push_user(&h.user_message);
+                    session.push_assistant(&h.bot_response);
+                }
+                session.push_user(&user_query);
+                let response = model.chat(
+                    session.messages(),
+                    #[cfg(feature = "tools")] &[],
+                    #[cfg(not(feature = "tools"))] &[],
+                )?;
+                response.content
+            }
             // For other backends fall back to a single concatenated prompt.
             _ => {
                 let fallback = format!("{system}\n\n{user_query}");
@@ -490,6 +519,27 @@ impl Query {
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
             }
+            #[cfg(feature = "native")]
+            LLM::Native(qwen_config) => {
+                use crate::qwen::{
+                    model::QwenModel,
+                    chat::ChatSession,
+                };
+                let history = self.read_history()?;
+                let model = QwenModel::load(qwen_config.clone())?;
+                let mut session = ChatSession::new();
+                for h in &history {
+                    session.push_user(&h.user_message);
+                    session.push_assistant(&h.bot_response);
+                }
+                session.push_user(&text);
+                let response = model.chat(
+                    session.messages(),
+                    #[cfg(feature = "tools")] &[],
+                    #[cfg(not(feature = "tools"))] &[],
+                )?;
+                response.content
+            }
             // Add other LLMs here as needed
             _ => return Err(ErhLlmError::ConfigError("LLM backend not supported".into())),
         };
@@ -541,6 +591,28 @@ impl Query {
                     on_chunk,
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
+            }
+            #[cfg(feature = "native")]
+            LLM::Native(qwen_config) => {
+                use crate::qwen::{
+                    model::QwenModel,
+                    chat::ChatSession,
+                };
+                let model = QwenModel::load(qwen_config.clone())?;
+                let mut session = ChatSession::with_system(&composed.system);
+                for h in &history {
+                    session.push_user(&h.user_message);
+                    session.push_assistant(&h.bot_response);
+                }
+                session.push_user(&composed.user);
+                // llama-cpp-2 is synchronous; run on blocking thread and stream the full response.
+                let response = model.chat(
+                    session.messages(),
+                    #[cfg(feature = "tools")] &[],
+                    #[cfg(not(feature = "tools"))] &[],
+                )?;
+                on_chunk(response.content.clone());
+                response.content
             }
             _ => {
                 // Fallback: non-streaming execute, emit as a single chunk
