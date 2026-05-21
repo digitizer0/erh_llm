@@ -35,9 +35,10 @@ schemars = { version = "1.2", optional = true }
 # Native LLM support
 llama-cpp-2 = { version = "=0.1.146", optional = true }
 llama-cpp-sys-2 = { version = "=0.1.146", optional = true }
+huggingface-hub = { git = "https://github.com/huggingface/huggingface_hub_rust.git" , optional = true }
 
 [features]
-default = ["tools","intel-arc"]
+default = ["tools"]
 sqlite_hist = ["rusqlite", "uuid","r2d2", "r2d2_sqlite"]
 mysql_hist = ["mysql"]
 mssql_hist = ["tiberius"]
@@ -45,7 +46,7 @@ tools = []
 anthropic = []
 
 reasoning = []
-native = ["reasoning","llama-cpp-2","llama-cpp-sys-2"]
+native = ["reasoning","llama-cpp-2","llama-cpp-sys-2", "huggingface-hub"]
 cuda = ["native", "llama-cpp-2/cuda", "llama-cpp-sys-2/cuda"]
 intel-arc = ["native", "llama-cpp-2/vulkan", "llama-cpp-sys-2/vulkan"]
 

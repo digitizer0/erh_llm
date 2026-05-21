@@ -115,6 +115,35 @@ impl QwenModel {
     pub fn load(config: QwenConfig) -> Result<Self> {
         #[cfg(feature = "native")]
         {
+/*
+            // `download_model` is async. Creating a new Tokio runtime while
+            // already inside an existing runtime will panic. Detect whether
+            // we're currently inside a runtime and, if so, run the async
+            // downloader on a dedicated thread with its own runtime. This
+            // mirrors the strategy used elsewhere in the crate.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let cfg = config.clone();
+                let join_res = std::thread::spawn(move || {
+                    let rt = tokio::runtime::Runtime::new()
+                        .map_err(|e| ErhLlmError::ConfigError(format!("Failed to create Tokio runtime: {e}")))?;
+                    rt.block_on(crate::qwen::download_model(cfg, PathBuf::from("/tmp/hf-downloads")))
+                        .map_err(|e| ErhLlmError::ConfigError(format!("Failed to download model: {e}")))
+                })
+                .join();
+
+                match join_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err(ErhLlmError::ConfigError("Model download thread panicked".into())),
+                }
+            } else {
+                tokio::runtime::Runtime::new()
+                    .map_err(|e| ErhLlmError::ConfigError(format!("Failed to create Tokio runtime: {e}")))?
+                    .block_on(crate::qwen::download_model(config.clone(), PathBuf::from("/tmp/hf-downloads")))
+                    .map_err(|e| ErhLlmError::ConfigError(format!("Failed to download model: {e}")))?;
+            }
+*/
+            log::debug!("Loading Qwen model from {:?} with config: {:?}", config.model_path, config);
             use llama_cpp_2::{
                 llama_backend::LlamaBackend,
                 model::{params::LlamaModelParams, LlamaModel},
