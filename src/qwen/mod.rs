@@ -45,6 +45,7 @@ pub mod model;
 pub mod reasoning;
 #[cfg(feature = "tools")]
 pub mod tool;
+pub mod model_cache;
 
 use std::path::PathBuf;
 
