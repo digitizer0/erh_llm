@@ -27,7 +27,6 @@
           buildInputs = with pkgs; [
             cargo-watch
             cargo-audit
-            sqlite
             llvmPackages.libclang
             llvmPackages.clang
             vulkan-headers

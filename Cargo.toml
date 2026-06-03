@@ -16,7 +16,7 @@ serde_json = "1.0"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 
 #SQLite
-rusqlite = { version = "0.40", optional = true }
+rusqlite = { version = "0.39", optional = true }
 uuid = { version = "1.23", optional = true }
 r2d2 = { version = "0.8", optional = true }
 r2d2_sqlite = { version = "0.34", optional = true }
@@ -39,17 +39,22 @@ huggingface-hub = { git = "https://github.com/huggingface/huggingface_hub_rust.g
 
 [features]
 default = ["tools"]
-sqlite_hist = ["rusqlite", "uuid", "r2d2", "r2d2_sqlite"]
-mysql_hist = ["mysql"]
-mssql_hist = ["tiberius"]
-tools = []
+sqlite_hist = ["dep:rusqlite", "dep:uuid", "dep:r2d2", "dep:r2d2_sqlite"]
+mysql_hist = ["dep:mysql"]
+mssql_hist = ["dep:tiberius"]
+tools = ["dep:schemars"]
 anthropic = []
 
 reasoning = []
 embedding = []
-native = ["reasoning", "llama-cpp-2", "llama-cpp-sys-2", "huggingface-hub"]
-cuda = ["native", "llama-cpp-2/cuda", "llama-cpp-sys-2/cuda"]
-intel-arc = ["native", "llama-cpp-2/vulkan", "llama-cpp-sys-2/vulkan"]
+native = [
+    "reasoning",
+    "dep:llama-cpp-2",
+    "dep:llama-cpp-sys-2",
+    "dep:huggingface-hub",
+]
+cuda = ["native", "llama-cpp-2?/cuda", "llama-cpp-sys-2?/cuda"]
+intel-arc = ["native", "llama-cpp-2?/vulkan", "llama-cpp-sys-2?/vulkan"]
 
 #[lints.clippy]
 # Deny dangerous patterns
