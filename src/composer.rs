@@ -32,6 +32,7 @@ pub struct ComposedPrompt {
 ///
 /// # Example
 /// ```rust
+/// use erh_llm::PromptComposer;
 /// let composed = PromptComposer::new()
 ///     .constraint("You are a helpful assistant. Answer only with information found in the context.")
 ///     .context("The document states that the deadline is 2026-06-01.")
@@ -125,4 +126,3 @@ impl PromptComposer {
         }
     }
 }
-

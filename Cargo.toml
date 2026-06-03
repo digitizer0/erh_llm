@@ -37,6 +37,16 @@ llama-cpp-2 = { version = "=0.1.146", optional = true }
 llama-cpp-sys-2 = { version = "=0.1.146", optional = true }
 huggingface-hub = { git = "https://github.com/huggingface/huggingface_hub_rust.git", optional = true }
 
+[dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }
+mockito = "1.4"
+tokio = { version = "1.52", features = ["rt", "rt-multi-thread"] }
+
+[[bench]]
+name = "llama_cpp_benchmark"
+harness = false
+required-features = ["native", "embedding"]
+
 [features]
 default = ["tools"]
 sqlite_hist = ["dep:rusqlite", "dep:uuid", "dep:r2d2", "dep:r2d2_sqlite"]
@@ -44,7 +54,6 @@ mysql_hist = ["dep:mysql"]
 mssql_hist = ["dep:tiberius"]
 tools = ["dep:schemars"]
 anthropic = []
-
 reasoning = []
 embedding = []
 native = [

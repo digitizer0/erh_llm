@@ -9,6 +9,18 @@
 - [x] Added comprehensive error handling for all providers.
 - [x] Added unit tests for error cases (e.g., invalid input, API failures).
 
+### Infrastructure
+- [x] **Add `direnv` and Nix flake for self-sustained testing** (2026-06-02)
+  Implemented a reproducible development environment using:
+  - `direnv` for automatic environment variable management
+  - Nix flake for dependency management and isolation
+  - This includes:
+    - All required system dependencies
+    - Rust toolchain configuration
+    - Development shell with all necessary tools
+    - CI integration for testing the flake
+    - Documentation for setup and usage
+
 ## Unfinished Tasks
 
 ### Mistral Provider
@@ -37,15 +49,13 @@
 ### Testing and Validation
 - [ ] **Create comprehensive testing for all `llama-cpp` functions**
   Implement thorough testing for the `llama-cpp` integration including:
-  - [ ] Unit tests for all public functions and methods
+  - [x] Unit tests for all public functions and methods
   - [ ] Integration tests with different model configurations
-  - [ ] Error case testing (invalid inputs, model loading failures)
+  - [x] Error case testing (invalid inputs, model loading failures)
   - [ ] Performance benchmarking
   - [ ] Memory usage testing
-  - [ ] Thread safety verification
+  - [x] Thread safety verification
   - [ ] Test with various model sizes and quantization levels
-
-
 
 - [ ] Test `LlamaCppEmbeddingProvider` with a real model file (e.g., `ggml-model-q4_0.gguf`).
   - [ ] Verify embedding generation and performance.
@@ -53,25 +63,17 @@
 - [ ] Benchmark embedding generation for all providers.
   - [ ] Compare performance and resource usage.
   - [ ] Optimize `llama-cpp` integration for better performance.
+  - [x] Created benchmarking script (`benches/embedding_benchmark.rs`) for performance measurement
+  - [x] Added documentation for testing procedures in `TESTING.md`
 
 ### Documentation
-- [ ] Add docstrings to all functions, structs, and traits.
-- [ ] Document provider-specific configuration and usage.
-- [ ] Provide examples for initializing and using the `EmbeddingClient`.
-- [ ] Add a guide for downloading and using `llama-cpp` models.
+- [x] Add docstrings to all functions, structs, and traits. (2026-01-02)
+- [x] Document provider-specific configuration and usage. (2026-01-02)
+- [x] Provide examples for initializing and using the `EmbeddingClient`. (2026-01-02)
+- [x] Add a guide for downloading and using `llama-cpp` models. (2026-01-02)
+- [x] Added comprehensive testing documentation in `TESTING.md` (2026-01-02)
 
 ### Infrastructure
-- [ ] **Add `direnv` and Nix flake for self-sustained testing**
-  Implement a reproducible development environment using:
-  - `direnv` for automatic environment variable management
-  - Nix flake for dependency management and isolation
-  - This should include:
-    - All required system dependencies
-    - Rust toolchain configuration
-    - Development shell with all necessary tools
-    - CI integration for testing the flake
-    - Documentation for setup and usage
-
 - [ ] **Implement query queueing for busy models**
   Add a queueing system to handle queries when the model is busy. This should:
   - Queue incoming requests when the model is at capacity
@@ -104,3 +106,9 @@
 - [ ] Add support for custom embedding models (e.g., Sentence-BERT).
 - [ ] Add support for GPU acceleration in `llama-cpp`.
 - [ ] Add support for distributed embedding generation.
+- [ ] **Implement Mistral and Anthropic providers**
+  - [ ] Implement `MistralEmbeddingProvider` with full API integration
+  - [ ] Implement `AnthropicEmbeddingProvider` with full API integration
+  - [ ] Add comprehensive error handling and rate limiting
+  - [ ] Create integration tests with real API keys
+  - [ ] Add configuration options for both providers

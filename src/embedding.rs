@@ -7,27 +7,25 @@ use log::info;
 /// including Ollama, Mistral, Anthropic, and llama-cpp. The `EmbeddingProvider` trait defines
 /// the common interface, and the `EmbeddingClient` provides a provider-agnostic way to generate
 /// embeddings.
-//!
-//! This module provides a unified interface for generating embeddings using various providers,
-//! including Ollama, Mistral, Anthropic, and llama-cpp. The `EmbeddingProvider` trait defines
-//! the common interface, and each provider implements it for their specific backend.
 
 use async_trait::async_trait;
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use std::error::Error;
-use std::fmt;
+
+
 use std::path::PathBuf;
-use std::sync::Arc;
+
+use thiserror::Error;
+
 #[cfg(feature = "native")]
 use {
     llama_cpp_2::{
-        context::LlamaContext,
-        context_params::LlamaContextParams,
+
+        context::params::LlamaContextParams,
+        llama_backend::LlamaBackend,
         model::LlamaModel,
-        model_params::LlamaModelParams,
+        model::params::LlamaModelParams,
     },
     std::ffi::CString,
+
 };
 
 /// Error type for embedding generation.
@@ -64,6 +62,26 @@ pub enum EmbeddingError {
     /// Global client not initialized.
     #[error("Global embedding client not initialized")]
     GlobalClientNotInitialized,
+
+    /// Llama.cpp model load error
+    #[error("Llama model load error: {0}")]
+    LlamaModelLoadError(String),
+
+    /// Llama.cpp context load error
+    #[error("Llama context load error: {0}")]
+    LlamaContextLoadError(String),
+}
+
+impl From<llama_cpp_2::LlamaModelLoadError> for EmbeddingError {
+    fn from(err: llama_cpp_2::LlamaModelLoadError) -> Self {
+        EmbeddingError::LlamaModelLoadError(err.to_string())
+    }
+}
+
+impl From<llama_cpp_2::LlamaContextLoadError> for EmbeddingError {
+    fn from(err: llama_cpp_2::LlamaContextLoadError) -> Self {
+        EmbeddingError::LlamaContextLoadError(err.to_string())
+    }
 }
 
 // The `thiserror` derive macro automatically implements `Display`, `Error`, and `From` for `reqwest::Error`.
@@ -72,7 +90,7 @@ pub enum EmbeddingError {
 ///
 /// This trait defines the interface for generating embeddings from text.
 #[async_trait]
-pub trait EmbeddingProvider: Send + Sync {
+pub trait EmbeddingProvider {
     /// Generates embeddings for the given input text.
     ///
     /// # Arguments
@@ -192,8 +210,8 @@ pub struct LlamaCppConfig {
 #[cfg(feature = "native")]
 pub struct LlamaCppEmbeddingProvider {
     model: Arc<LlamaModel>,
-    context: LlamaContext,
     config: LlamaCppConfig,
+    backend: LlamaBackend,
 }
 
 #[cfg(feature = "native")]
@@ -206,26 +224,20 @@ impl LlamaCppEmbeddingProvider {
     /// # Returns
     /// A new `LlamaCppEmbeddingProvider` or an `EmbeddingError` if initialization fails.
     pub fn new(config: LlamaCppConfig) -> Result<Self, EmbeddingError> {
-        let model_params = LlamaModelParams {
-            n_gpu_layers: 0, // Disable GPU for now
-            ..Default::default()
-        };
+        let backend = LlamaBackend::init()
+            .map_err(|e| EmbeddingError::ModelError(format!("Failed to initialize backend: {}", e)))?;
 
-        let model = LlamaModel::load_from_file(&config.model_path, &model_params)
-            .map_err(|e| EmbeddingError::ModelError(format!("Failed to load model: {}", e)))?;
+        let mut model_params = LlamaModelParams::default();
+        model_params = model_params.with_n_gpu_layers(0); // Disable GPU for now
 
-        let mut context_params = LlamaContextParams::default();
-        context_params.n_ctx = config.n_ctx as i32;
-        context_params.embedding = config.embedding;
+        let model = LlamaModel::load_from_file(&backend, &config.model_path, &model_params)
+            .map_err(|e| EmbeddingError::LlamaModelLoadError(e.to_string()))?;
 
-        let context = model
-            .new_context(&context_params)
-            .map_err(|e| EmbeddingError::ModelError(format!("Failed to create context: {}", e)))?;
 
         Ok(Self {
             model: Arc::new(model),
-            context,
             config,
+            backend,
         })
     }
 
@@ -240,10 +252,10 @@ impl LlamaCppEmbeddingProvider {
         let c_string = CString::new(input)
             .map_err(|e| EmbeddingError::TokenizationError(format!("Failed to create CString: {}", e)))?;
 
-        let tokens = self.context.tokenize(&c_string, true)
+        let tokens = self.model.str_to_token(c_string.to_str().unwrap(), llama_cpp_2::model::AddBos::Always)
             .map_err(|e| EmbeddingError::TokenizationError(format!("Failed to tokenize: {}", e)))?;
 
-        Ok(tokens)
+        Ok(tokens.into_iter().map(|t| t.0).collect())
     }
 }
 
@@ -255,20 +267,31 @@ impl EmbeddingProvider for LlamaCppEmbeddingProvider {
             return Err(EmbeddingError::InvalidInput("Input text cannot be empty".to_string()));
         }
 
+        // Create a new context for this request
+        let mut context_params = LlamaContextParams::default();
+        context_params = context_params.with_n_ctx(Some(std::num::NonZeroU32::new(self.config.n_ctx as u32).unwrap()));
+        context_params = context_params.with_embeddings(self.config.embedding);
+
+        let mut context = self.model.new_context(&self.backend, context_params)
+            .map_err(|e| EmbeddingError::LlamaContextLoadError(e.to_string()))?;
+
         let tokens = self.tokenize(input)?;
         let n_tokens = tokens.len();
 
-        // Set the number of threads for inference
-        self.context.set_n_threads(self.config.n_threads as i32);
+        // Create a batch for evaluation
+        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(n_tokens, 1);
+        for (i, &token) in tokens.iter().enumerate() {
+            batch.add(llama_cpp_2::token::LlamaToken(token), i as i32, &[0], false);
+        }
 
         // Evaluate the tokens to generate embeddings
-        self.context
-            .eval(&tokens, n_tokens as i32, 0)
+        context.decode(&mut batch)
             .map_err(|e| EmbeddingError::ProviderError(format!("Failed to evaluate tokens: {}", e)))?;
 
         // Get the embeddings for the last token (or average, depending on use case)
-        let embeddings = self.context.get_embeddings()
-            .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get embeddings: {}", e)))?;
+        let embeddings = context.embeddings_ith(n_tokens as i32 - 1)
+            .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get embeddings: {}", e)))?
+            .to_vec();
 
         Ok(embeddings)
     }
@@ -313,8 +336,9 @@ impl EmbeddingClient {
     }
 }
 
-pub(crate) generate_embeddings(input:&str) -> Result<Vec<f32>, EmbeddingError> {
+pub(crate) fn generate_embeddings(_input:&str) -> Result<Vec<f32>, EmbeddingError> {
     //TODO Write this agnostic function
+    Err(EmbeddingError::NoProviderAvailable)
 }
 
 #[cfg(test)]
@@ -434,6 +458,164 @@ mod tests {
 
             let result = client.generate_embeddings("").await;
             assert!(matches!(result, Err(EmbeddingError::InvalidInput(_))));
+        }
+    }
+
+    /// Helper function to check if a model file exists and is accessible.
+    #[cfg(feature = "native")]
+    fn model_file_exists(model_path: &str) -> bool {
+        std::path::Path::new(model_path).exists()
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn test_llama_cpp_embedding_provider_valid_initialization() {
+        // Use a default model path for testing
+        let model_path = "ggml-model-q4_0.gguf";
+
+        if !model_file_exists(model_path) {
+            eprintln!(
+                "Skipping test: Model file not found at {}. \
+                To run this test, download a model file (e.g., from HuggingFace) and place it at {}.",
+                model_path, model_path
+            );
+            return;
+        }
+
+        let config = LlamaCppConfig {
+            model_path: PathBuf::from(model_path),
+            n_threads: 4,
+            n_ctx: 512,
+            embedding: true,
+        };
+
+        let result = LlamaCppEmbeddingProvider::new(config);
+        assert!(result.is_ok(), "Failed to initialize LlamaCppEmbeddingProvider: {:?}", result.err());
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn test_llama_cpp_embedding_provider_tokenize() {
+        // Use a default model path for testing
+        let model_path = "ggml-model-q4_0.gguf";
+
+        if !model_file_exists(model_path) {
+            eprintln!(
+                "Skipping test: Model file not found at {}. \
+                To run this test, download a model file (e.g., from HuggingFace) and place it at {}.",
+                model_path, model_path
+            );
+            return;
+        }
+
+        let config = LlamaCppConfig {
+            model_path: PathBuf::from(model_path),
+            n_threads: 4,
+            n_ctx: 512,
+            embedding: true,
+        };
+
+        let provider = LlamaCppEmbeddingProvider::new(config).expect("Failed to initialize provider");
+        let result = provider.tokenize("test input");
+        assert!(result.is_ok(), "Failed to tokenize input: {:?}", result.err());
+
+        let tokens = result.unwrap();
+        assert!(!tokens.is_empty(), "Tokenization returned empty tokens");
+
+        // Test empty input
+        let result = provider.tokenize("");
+        assert!(result.is_ok(), "Failed to tokenize empty input: {:?}", result.err());
+
+        // Test input with special characters
+        let result = provider.tokenize("test input with special chars: !@#$%^&*()");
+        assert!(result.is_ok(), "Failed to tokenize input with special characters: {:?}", result.err());
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn test_llama_cpp_embedding_provider_generate_embeddings() {
+        // Use a default model path for testing
+        let model_path = "ggml-model-q4_0.gguf";
+
+        if !model_file_exists(model_path) {
+            eprintln!(
+                "Skipping test: Model file not found at {}. \
+                To run this test, download a model file (e.g., from HuggingFace) and place it at {}.",
+                model_path, model_path
+            );
+            return;
+        }
+
+        let config = LlamaCppConfig {
+            model_path: PathBuf::from(model_path),
+            n_threads: 4,
+            n_ctx: 512,
+            embedding: true,
+        };
+
+        let provider = LlamaCppEmbeddingProvider::new(config).expect("Failed to initialize provider");
+        let result = provider.generate_embeddings("test input").await;
+        assert!(result.is_ok(), "Failed to generate embeddings: {:?}", result.err());
+
+        let embeddings = result.unwrap();
+        assert!(!embeddings.is_empty(), "Embeddings are empty");
+        assert!(embeddings.iter().all(|&x| x != 0.0), "Embeddings contain zeros");
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn test_llama_cpp_embedding_provider_context_window() {
+        // Use a default model path for testing
+        let model_path = "ggml-model-q4_0.gguf";
+
+        if !model_file_exists(model_path) {
+            eprintln!(
+                "Skipping test: Model file not found at {}. \
+                To run this test, download a model file (e.g., from HuggingFace) and place it at {}.",
+                model_path, model_path
+            );
+            return;
+        }
+
+        // Use a small context window to test overflow
+        let config = LlamaCppConfig {
+            model_path: PathBuf::from(model_path),
+            n_threads: 4,
+            n_ctx: 10, // Small context window
+            embedding: true,
+        };
+
+        let provider = LlamaCppEmbeddingProvider::new(config).expect("Failed to initialize provider");
+
+        // Generate a long input that exceeds the context window
+        let long_input = "This is a very long input that should exceed the small context window size. ".repeat(5);
+        let result = provider.generate_embeddings(&long_input).await;
+
+        // The provider should handle this gracefully, but the exact behavior depends on the model
+        assert!(result.is_ok(), "Failed to handle long input: {:?}", result.err());
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn test_llama_cpp_model_file_check() {
+        // Use a default model path for testing
+        let model_path = "ggml-model-q4_0.gguf";
+
+        if !model_file_exists(model_path) {
+            eprintln!(
+                "\n=== Model File Check ===\n\
+                Model file not found at {}.\n\n\
+                To run tests with llama-cpp, you need to download a model file.\n\
+                Here are the steps to set up the model:\n\n\
+                1. Download a model file (e.g., from HuggingFace Hub):\n\
+                   - Example: https://huggingface.co/TheBloke/Llama-2-7B-GGUF/resolve/main/llama-2-7b.Q4_0.gguf\n\
+                2. Place the model file in the project root directory.\n\
+                3. Rename the model file to 'ggml-model-q4_0.gguf' or update the test configuration.\n\n\
+                Note: Model files can be large (several GB), so ensure you have enough disk space.\n",
+                model_path
+            );
+        } else {
+            println!("Model file found at {}. Tests can be run with this model.", model_path);
         }
     }
 }

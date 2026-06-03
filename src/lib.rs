@@ -20,10 +20,17 @@ mod components;
 pub mod qwen;
 
 #[cfg(feature="embedding")]
-mod embedding
+pub mod embedding;
 
 pub use composer::{ComposedPrompt, PromptComposer};
 pub use errors::{ErhLlmError, Result};
+#[cfg(all(feature="embedding",feature="native"))]
+pub use embedding::{
+    EmbeddingClient, EmbeddingError, EmbeddingProvider,
+    LlamaCppConfig, LlamaCppEmbeddingProvider,
+};
+#[cfg(all(feature="embedding",not(feature="native")))]
+pub use provider::{OllamaConfig, OllamaEmbeddingProvider};
 pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig};
 #[cfg(feature = "native")]
 pub use provider::NativeConfig;
@@ -694,7 +701,8 @@ impl Query {
 /// symbols & pictographs, transport & map symbols, and regional indicator flags.
 ///
 /// # Example
-/// ```rust
+/// ```
+/// use erh_llm::demoji;
 /// let clean = demoji!("Hello 🌍!");
 /// assert_eq!(clean, "Hello !");
 /// ```
