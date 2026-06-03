@@ -19,6 +19,9 @@ mod components;
 #[cfg(feature="native")]
 pub mod qwen;
 
+#[cfg(feature="embedding")]
+mod embedding
+
 pub use composer::{ComposedPrompt, PromptComposer};
 pub use errors::{ErhLlmError, Result};
 pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig};
