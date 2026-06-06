@@ -196,6 +196,25 @@ struct OllamaEmbeddingResponse {
     embeddings: Vec<f32>,
 }
 
+/// Pooling strategy for embedding generation.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolingStrategy {
+    /// Use sequence-level embeddings (model's built-in pooling, recommended).
+    Sequence,
+    /// Use the last token's embedding.
+    LastToken,
+    /// Use mean pooling across all tokens.
+    Mean,
+}
+
+#[cfg(feature = "native")]
+impl Default for PoolingStrategy {
+    fn default() -> Self {
+        PoolingStrategy::Sequence
+    }
+}
+
 /// Configuration for the llama-cpp embedding provider.
 #[cfg(feature = "native")]
 #[derive(Debug, Clone)]
@@ -208,15 +227,122 @@ pub struct LlamaCppConfig {
     pub n_ctx: usize,
     /// Whether to use embedding mode.
     pub embedding: bool,
+    /// Pooling strategy for generating embeddings.
+    pub pooling: PoolingStrategy,
+    /// Whether to L2 normalize the embeddings.
+    pub normalize: bool,
+}
+
+#[cfg(feature = "native")]
+impl LlamaCppConfig {
+    /// Creates a new `LlamaCppConfig` with the given model path and default settings.
+    ///
+    /// # Arguments
+    /// * `model_path` - Path to the GGUF model file.
+    ///
+    /// # Default Settings
+    /// - `n_threads`: Number of CPU cores available
+    /// - `n_ctx`: 2048 tokens
+    /// - `embedding`: true
+    /// - `pooling`: Sequence (uses model's built-in pooling)
+    /// - `normalize`: true (recommended for similarity search)
+    pub fn new(model_path: PathBuf) -> Self {
+        Self {
+            model_path,
+            n_threads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+            n_ctx: 2048,
+            embedding: true,
+            pooling: PoolingStrategy::default(),
+            normalize: true,
+        }
+    }
+
+    /// Sets the number of threads to use for inference.
+    pub fn with_n_threads(mut self, n_threads: usize) -> Self {
+        self.n_threads = n_threads;
+        self
+    }
+
+    /// Sets the context window size.
+    pub fn with_n_ctx(mut self, n_ctx: usize) -> Self {
+        self.n_ctx = n_ctx;
+        self
+    }
+
+    /// Sets the pooling strategy for embeddings.
+    pub fn with_pooling(mut self, pooling: PoolingStrategy) -> Self {
+        self.pooling = pooling;
+        self
+    }
+
+    /// Sets whether to L2 normalize the embeddings.
+    pub fn with_normalize(mut self, normalize: bool) -> Self {
+        self.normalize = normalize;
+        self
+    }
 }
 
 /// Llama-cpp embedding provider.
 ///
 /// This provider generates embeddings using the llama-cpp library.
+///
+/// # Embedding Extraction Strategies
+///
+/// The provider supports three pooling strategies:
+///
+/// - **Sequence** (recommended): Uses the model's built-in pooling mechanism (e.g., mean pooling).
+///   This is the most accurate for sentence embeddings and falls back to last token if unavailable.
+///
+/// - **LastToken**: Uses only the last token's embedding. This is faster but may be less accurate
+///   for sentence-level semantics unless the model is specifically trained for this.
+///
+/// - **Mean**: Averages all token embeddings. This provides good results but is slower than
+///   sequence pooling as it requires extracting embeddings for every token.
+///
+/// # L2 Normalization
+///
+/// When `normalize` is enabled, the embeddings are L2-normalized (unit length). This is
+/// recommended for similarity search tasks as it allows using simple dot product for
+/// cosine similarity calculations.
+///
+/// # Example
+///
+/// ```no_run
+/// use erh_llm::embedding::{LlamaCppConfig, LlamaCppEmbeddingProvider, EmbeddingProvider, PoolingStrategy};
+/// use std::path::PathBuf;
+///
+/// #[tokio::main]
+/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+///     // Simple usage with defaults (sequence pooling, normalized)
+///     let config = LlamaCppConfig::new(PathBuf::from("model.gguf"));
+///     let provider = LlamaCppEmbeddingProvider::new(config)?;
+///     
+///     let embeddings = provider.generate_embeddings("Hello, world!").await?;
+///     println!("Generated {} dimensional embedding", embeddings.len());
+///     
+///     // Advanced usage with custom settings
+///     let config = LlamaCppConfig::new(PathBuf::from("model.gguf"))
+///         .with_pooling(PoolingStrategy::Mean)
+///         .with_normalize(false)
+///         .with_n_threads(8)
+///         .with_n_ctx(4096);
+///     
+///     let provider = LlamaCppEmbeddingProvider::new(config)?;
+///     let embeddings = provider.generate_embeddings("Custom settings example").await?;
+///     
+///     Ok(())
+/// }
+/// ```
 #[cfg(feature = "native")]
 pub struct LlamaCppEmbeddingProvider {
+    /// The loaded GGUF model used for generating embeddings.
     model: Arc<LlamaModel>,
+    /// Configuration settings for the provider.
     config: LlamaCppConfig,
+    /// The llama.cpp backend. This must be kept alive for the lifetime of the provider
+    /// as the model and contexts depend on it. Dropping this would invalidate the model.
     backend: LlamaBackend,
 }
 
@@ -294,10 +420,56 @@ impl EmbeddingProvider for LlamaCppEmbeddingProvider {
         context.decode(&mut batch)
             .map_err(|e| EmbeddingError::ProviderError(format!("Failed to evaluate tokens: {}", e)))?;
 
-        // Get the embeddings for the last token (or average, depending on use case)
-        let embeddings = context.embeddings_ith(n_tokens as i32 - 1)
-            .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get embeddings: {}", e)))?
-            .to_vec();
+        // Get embeddings based on pooling strategy
+        let mut embeddings = match self.config.pooling {
+            PoolingStrategy::Sequence => {
+                // Use sequence-level embeddings (model's built-in pooling)
+                context.embeddings_seq_ith(0)
+                    .or_else(|_| {
+                        // Fallback to last token if sequence embeddings are not available
+                        context.embeddings_ith(n_tokens as i32 - 1)
+                    })
+                    .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get embeddings: {}", e)))?
+                    .to_vec()
+            }
+            PoolingStrategy::LastToken => {
+                // Use the last token's embedding
+                context.embeddings_ith(n_tokens as i32 - 1)
+                    .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get embeddings: {}", e)))?
+                    .to_vec()
+            }
+            PoolingStrategy::Mean => {
+                // Calculate mean pooling across all tokens
+                let n_embd = context.embeddings_ith(0)
+                    .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get embeddings: {}", e)))?
+                    .len();
+                
+                let mut sum = vec![0.0f32; n_embd];
+                for i in 0..n_tokens {
+                    let token_emb = context.embeddings_ith(i as i32)
+                        .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get token {} embeddings: {}", i, e)))?;
+                    for (j, &val) in token_emb.iter().enumerate() {
+                        sum[j] += val;
+                    }
+                }
+                
+                // Average the embeddings
+                for val in &mut sum {
+                    *val /= n_tokens as f32;
+                }
+                sum
+            }
+        };
+
+        // Apply L2 normalization if requested
+        if self.config.normalize {
+            let norm = embeddings.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for val in &mut embeddings {
+                    *val /= norm;
+                }
+            }
+        }
 
         Ok(embeddings)
     }
@@ -420,6 +592,8 @@ mod tests {
             n_threads: 4,
             n_ctx: 512,
             embedding: true,
+            pooling: PoolingStrategy::default(),
+            normalize: false,
         };
 
         let result = LlamaCppEmbeddingProvider::new(config);
@@ -435,6 +609,8 @@ mod tests {
             n_threads: 4,
             n_ctx: 512,
             embedding: true,
+            pooling: PoolingStrategy::default(),
+            normalize: false,
         };
 
         if let Ok(provider) = LlamaCppEmbeddingProvider::new(config) {
@@ -469,6 +645,8 @@ mod tests {
             n_threads: 4,
             n_ctx: 512,
             embedding: true,
+            pooling: PoolingStrategy::default(),
+            normalize: false,
         };
 
         let result = LlamaCppEmbeddingProvider::new(config);
@@ -495,6 +673,8 @@ mod tests {
             n_threads: 4,
             n_ctx: 512,
             embedding: true,
+            pooling: PoolingStrategy::default(),
+            normalize: false,
         };
 
         let provider = LlamaCppEmbeddingProvider::new(config).expect("Failed to initialize provider");
@@ -533,6 +713,8 @@ mod tests {
             n_threads: 4,
             n_ctx: 512,
             embedding: true,
+            pooling: PoolingStrategy::default(),
+            normalize: false,
         };
 
         let provider = LlamaCppEmbeddingProvider::new(config).expect("Failed to initialize provider");
@@ -565,6 +747,8 @@ mod tests {
             n_threads: 4,
             n_ctx: 10, // Small context window
             embedding: true,
+            pooling: PoolingStrategy::default(),
+            normalize: false,
         };
 
         let provider = LlamaCppEmbeddingProvider::new(config).expect("Failed to initialize provider");

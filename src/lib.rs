@@ -27,7 +27,7 @@ pub use errors::{ErhLlmError, Result};
 #[cfg(all(feature="embedding",feature="native"))]
 pub use embedding::{
     EmbeddingClient, EmbeddingError, EmbeddingProvider,
-    LlamaCppConfig, LlamaCppEmbeddingProvider,
+    LlamaCppConfig, LlamaCppEmbeddingProvider, PoolingStrategy,
 };
 #[cfg(all(feature="embedding",not(feature="native")))]
 pub use embedding::{OllamaConfig as OllamaEmbeddingConfig, OllamaEmbeddingProvider};
