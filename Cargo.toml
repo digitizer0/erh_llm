@@ -38,8 +38,8 @@ llama-cpp-sys-2 = { version = "=0.1.146", optional = true }
 huggingface-hub = { git = "https://github.com/huggingface/huggingface_hub_rust.git", optional = true }
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["async_tokio"] }
-mockito = "1.4"
+criterion = { version = "0.8", features = ["async_tokio"] }
+mockito = "1.7"
 tokio = { version = "1.52", features = ["rt", "rt-multi-thread"] }
 
 [[bench]]
