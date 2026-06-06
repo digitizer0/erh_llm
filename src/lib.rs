@@ -17,7 +17,7 @@ pub mod errors;
 mod components;
 
 #[cfg(feature="native")]
-pub mod qwen;
+pub mod native;
 
 #[cfg(feature="embedding")]
 pub mod embedding;
@@ -35,7 +35,7 @@ pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig};
 #[cfg(feature = "native")]
 pub use provider::NativeConfig;
 #[cfg(feature = "native")]
-pub use qwen::model::QwenConfig;
+pub use native::model::LlamaCppConfig as MyLlamaCppConfig;
 #[cfg(not(feature = "native"))]
 pub use ollama::{OllamaProvider};
 pub use ollama::ModelOptions;
@@ -148,7 +148,7 @@ pub enum LLM {
     /// A native llama-cpp model running locally (e.g. on Intel Arc via Vulkan).
     /// Requires the `native` / `intel-arc` feature flag.
     #[cfg(feature = "native")]
-    Native(crate::qwen::model::QwenConfig),
+    Native(crate::native::model::LlamaCppConfig),
     /// Placeholder variant for future backends; panics if used.
     Dummy,
 }
@@ -197,7 +197,7 @@ impl Default for LLM {
         }
         #[cfg(feature = "native")]
         {
-            LLM::Native(crate::qwen::model::QwenConfig::new("models/Qwen3.5-4B-Q4_K_M.gguf"))
+            LLM::Native(crate::native::model::LlamaCppConfig::new("models/Qwen3.5-4B-Q4_K_M.gguf"))
         }
     }
 }
@@ -467,7 +467,7 @@ impl Query {
             }
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
-                use crate::qwen::{
+                use crate::native::{
                     model::QwenModel,
                     chat::ChatSession,
                 };
@@ -544,7 +544,7 @@ impl Query {
             }
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
-                use crate::qwen::{
+                use crate::native::{
                     model::QwenModel,
                     chat::ChatSession,
                 };
@@ -618,7 +618,7 @@ impl Query {
             }
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
-                use crate::qwen::{
+                use crate::native::{
                     model::QwenModel,
                     chat::ChatSession,
                 };

@@ -3,7 +3,7 @@ use tokio::{sync::Mutex, task, time::sleep};
 
 use crate::errors::Result;
 
-use crate::qwen::{QwenConfig, QwenModel};
+use crate::native::{LlamaCppConfig, QwenModel};
 
 /// Default time-to-live for cached models: 5 minutes (matching ollama's default)
 pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
@@ -26,7 +26,7 @@ impl ModelCache {
     pub async fn load_and_hold(
         &self,
         key: impl Into<String>,
-        config: QwenConfig,
+        config: LlamaCppConfig,
         ttl: Option<Duration>,
     ) -> Result<Arc<QwenModel>> {
         let key = key.into();
@@ -74,7 +74,7 @@ impl ModelCache {
 
     /// Convenience helper to mark a model as the "most-recent" model and keep
     /// it alive for the default TTL (5 minutes). This mirrors ollama's default.
-    pub async fn load_most_recent(&self, config: QwenConfig) -> Result<Arc<QwenModel>> {
+    pub async fn load_most_recent(&self, config: LlamaCppConfig) -> Result<Arc<QwenModel>> {
         self.load_and_hold("most-recent", config, Some(DEFAULT_TTL)).await
     }
 

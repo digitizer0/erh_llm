@@ -14,7 +14,7 @@ use super::reasoning::split_thinking;
 
 /// Configuration used when loading a Qwen model.
 #[derive(Debug, Clone, PartialEq)]
-pub struct QwenConfig {
+pub struct LlamaCppConfig {
     /// Path to the GGUF model file on disk.
     pub model_path: PathBuf,
 
@@ -46,9 +46,9 @@ pub struct QwenConfig {
     pub reasoning: ReasoningMode,
 }
 
-impl Default for QwenConfig {
+impl Default for LlamaCppConfig {
     fn default() -> Self {
-        QwenConfig {
+        LlamaCppConfig {
             model_path: PathBuf::from("qwen3.5.gguf"),
             context_size: 4096,
             n_threads: 4,
@@ -62,10 +62,10 @@ impl Default for QwenConfig {
     }
 }
 
-impl QwenConfig {
+impl LlamaCppConfig {
     /// Create a config pointing at `model_path` with all other settings at defaults.
     pub fn new(model_path: impl Into<PathBuf>) -> Self {
-        QwenConfig {
+        LlamaCppConfig {
             model_path: model_path.into(),
             ..Default::default()
         }
@@ -95,7 +95,7 @@ impl QwenConfig {
 /// model handle. Otherwise it holds only the configuration and all `chat` calls
 /// return `Err("native feature not enabled")`.
 pub struct QwenModel {
-    pub config: QwenConfig,
+    pub config: LlamaCppConfig,
 
     /// The underlying llama.cpp model handle (only present with the `native` feature).
     #[cfg(feature = "native")]
@@ -112,7 +112,7 @@ impl QwenModel {
     /// # Errors
     /// - `native` feature not enabled → returns `Err` immediately.
     /// - File not found / unsupported format when using the native back-end.
-    pub fn load(config: QwenConfig) -> Result<Self> {
+    pub fn load(config: LlamaCppConfig) -> Result<Self> {
         #[cfg(feature = "native")]
         {
 /*
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn test_qwen_config_defaults() {
-        let cfg = QwenConfig::default();
+        let cfg = LlamaCppConfig::default();
         assert_eq!(cfg.context_size, 4096);
         assert_eq!(cfg.n_threads, 4);
         assert_eq!(cfg.max_new_tokens, 2048);
@@ -369,30 +369,30 @@ mod tests {
 
     #[test]
     fn test_qwen_config_new() {
-        let cfg = QwenConfig::new("/models/qwen3.5.gguf");
+        let cfg = LlamaCppConfig::new("/models/qwen3.5.gguf");
         assert_eq!(cfg.model_path, PathBuf::from("/models/qwen3.5.gguf"));
     }
 
     #[test]
     fn test_qwen_config_with_n_gpu_layers() {
-        let cfg = QwenConfig::new("/models/qwen3.5.gguf").with_n_gpu_layers(0);
+        let cfg = LlamaCppConfig::new("/models/qwen3.5.gguf").with_n_gpu_layers(0);
         assert_eq!(cfg.n_gpu_layers, 0);
 
-        let cfg_all = QwenConfig::new("/models/qwen3.5.gguf").with_n_gpu_layers(i32::MAX);
+        let cfg_all = LlamaCppConfig::new("/models/qwen3.5.gguf").with_n_gpu_layers(i32::MAX);
         assert_eq!(cfg_all.n_gpu_layers, i32::MAX);
     }
 
     #[cfg(feature = "reasoning")]
     #[test]
     fn test_qwen_config_with_reasoning() {
-        let cfg = QwenConfig::new("/models/qwen3.5.gguf")
+        let cfg = LlamaCppConfig::new("/models/qwen3.5.gguf")
             .with_reasoning(ReasoningMode::Enabled);
         assert_eq!(cfg.reasoning, ReasoningMode::Enabled);
     }
 
     #[test]
     fn test_load_without_native_fails() {
-        let cfg = QwenConfig::new("/tmp/nonexistent.gguf");
+        let cfg = LlamaCppConfig::new("/tmp/nonexistent.gguf");
         let _result = QwenModel::load(cfg);
         // Without the `native` feature, loading always returns an error.
         #[cfg(not(feature = "native"))]

@@ -11,12 +11,12 @@
 //!
 //! ```rust,no_run
 //! use qwen_rs::{
-//!     model::{QwenConfig, QwenModel},
+//!     model::{LlamaCppConfig, QwenModel},
 //!     chat::ChatSession,
 //! };
 //!
 //! # fn main() -> anyhow::Result<()> {
-//! let config = QwenConfig::new("/path/to/qwen3.5.Q4_K_M.gguf");
+//! let config = LlamaCppConfig::new("/path/to/qwen3.5.Q4_K_M.gguf");
 //! let model = QwenModel::load(config)?;
 //!
 //! let mut session = ChatSession::with_system("You are a helpful assistant.");
@@ -52,14 +52,14 @@ use std::path::PathBuf;
 // Convenience re-exports for the most commonly used types.
 pub use chat::{ChatMessage, ChatRole, ChatSession};
 use huggingface_hub::{HFClient, RepoDownloadFileParams};
-pub use model::{QwenConfig, QwenModel};
+pub use model::{LlamaCppConfig, QwenModel};
 #[cfg(feature = "reasoning")]
 pub use reasoning::ReasoningMode;
 #[cfg(feature = "tools")]
 pub use tool::{Tool, ToolCall, ToolResult};
 
 
-pub(crate) async fn download_model(_config: QwenConfig, modeldir: PathBuf) -> crate::errors::Result<()> {
+pub(crate) async fn download_model(_config: LlamaCppConfig, modeldir: PathBuf) -> crate::errors::Result<()> {
     // Hugging Face models may require authentication. Check common
     // environment variables and provide a clear error if none are set so
     // callers understand how to authenticate.
