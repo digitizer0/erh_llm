@@ -30,7 +30,7 @@ pub use embedding::{
     LlamaCppConfig, LlamaCppEmbeddingProvider,
 };
 #[cfg(all(feature="embedding",not(feature="native")))]
-pub use provider::{OllamaConfig, OllamaEmbeddingProvider};
+pub use embedding::{OllamaConfig as OllamaEmbeddingConfig, OllamaEmbeddingProvider};
 pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig};
 #[cfg(feature = "native")]
 pub use provider::NativeConfig;
@@ -312,6 +312,7 @@ impl Query {
     /// as a `String`. Returns an empty string on send failure.
     pub async fn execute(&mut self) -> Result<String> {
         debug!("Running query with message: {}", self.setup.prompt);
+        #[cfg(feature="tools")]
         debug!("ComponentRegistry: {:?}", self.components.as_ref().map(|c| c.components.len()));
 
         let qsetup = self.setup.clone();

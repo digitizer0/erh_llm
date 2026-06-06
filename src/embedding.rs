@@ -10,8 +10,11 @@ use log::info;
 
 use async_trait::async_trait;
 
-
-use std::path::PathBuf;
+#[cfg(not(feature="native"))]
+use {
+    reqwest::Client,
+    serde::{Serialize, Deserialize},
+};
 
 use thiserror::Error;
 
@@ -25,6 +28,7 @@ use {
         model::params::LlamaModelParams,
     },
     std::ffi::CString,
+    std::path::PathBuf,
 
 };
 
@@ -72,12 +76,14 @@ pub enum EmbeddingError {
     LlamaContextLoadError(String),
 }
 
+#[cfg(feature = "native")]
 impl From<llama_cpp_2::LlamaModelLoadError> for EmbeddingError {
     fn from(err: llama_cpp_2::LlamaModelLoadError) -> Self {
         EmbeddingError::LlamaModelLoadError(err.to_string())
     }
 }
 
+#[cfg(feature = "native")]
 impl From<llama_cpp_2::LlamaContextLoadError> for EmbeddingError {
     fn from(err: llama_cpp_2::LlamaContextLoadError) -> Self {
         EmbeddingError::LlamaContextLoadError(err.to_string())
@@ -336,6 +342,7 @@ impl EmbeddingClient {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn generate_embeddings(_input:&str) -> Result<Vec<f32>, EmbeddingError> {
     //TODO Write this agnostic function
     Err(EmbeddingError::NoProviderAvailable)
@@ -432,31 +439,6 @@ mod tests {
 
         if let Ok(provider) = LlamaCppEmbeddingProvider::new(config) {
             let result = provider.generate_embeddings("").await;
-            assert!(matches!(result, Err(EmbeddingError::InvalidInput(_))));
-        }
-
-        #[tokio::test]
-        async fn test_embedding_client() {
-            let config = OllamaConfig {
-                base_url: "http://localhost:11434".to_string(),
-                model: "mistral".to_string(),
-            };
-            let provider = Arc::new(OllamaEmbeddingProvider::new(config));
-            let client = EmbeddingClient::new(provider);
-
-            assert_eq!(client.provider_name(), "Ollama");
-        }
-
-        #[tokio::test]
-        async fn test_embedding_client_empty_input() {
-            let config = OllamaConfig {
-                base_url: "http://localhost:11434".to_string(),
-                model: "mistral".to_string(),
-            };
-            let provider = Arc::new(OllamaEmbeddingProvider::new(config));
-            let client = EmbeddingClient::new(provider);
-
-            let result = client.generate_embeddings("").await;
             assert!(matches!(result, Err(EmbeddingError::InvalidInput(_))));
         }
     }

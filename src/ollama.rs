@@ -429,6 +429,7 @@ fn strip_think_tags(s: &str) -> String {
     out.trim().to_string()
 }
 
+#[cfg_attr(not(feature = "tools"), allow(unused_mut))]
 async fn run_chat_loop(
     host: &str,
     port: u16,
