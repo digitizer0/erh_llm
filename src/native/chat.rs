@@ -99,7 +99,7 @@ impl ChatMessage {
 /// Typically you will:
 /// 1. Create a `ChatSession` with an optional system prompt.
 /// 2. Call `push_user` with each user turn.
-/// 3. Pass `session.messages()` to [`crate::model::QwenModel::chat`].
+/// 3. Pass `session.messages()` to the model's chat method.
 /// 4. Call `push_assistant` with the response so future turns see the history.
 #[derive(Debug, Clone, Default)]
 pub struct ChatSession {

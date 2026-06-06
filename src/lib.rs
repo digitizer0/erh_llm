@@ -197,7 +197,7 @@ impl Default for LLM {
         }
         #[cfg(feature = "native")]
         {
-            LLM::Native(crate::native::model::LlamaCppConfig::new("models/Qwen3.5-4B-Q4_K_M.gguf"))
+            LLM::Native(crate::native::model::LlamaCppConfig::new("models/model.gguf"))
         }
     }
 }
@@ -468,11 +468,11 @@ impl Query {
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
                 use crate::native::{
-                    model::QwenModel,
+                    model::NativeModel,
                     chat::ChatSession,
                 };
                 let history = self.read_history()?;
-                let model = QwenModel::load(qwen_config.clone())?;
+                let model = NativeModel::load(qwen_config.clone())?;
                 let mut session = ChatSession::with_system(&system);
                 for h in &history {
                     session.push_user(&h.user_message);
@@ -545,11 +545,11 @@ impl Query {
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
                 use crate::native::{
-                    model::QwenModel,
+                    model::NativeModel,
                     chat::ChatSession,
                 };
                 let history = self.read_history()?;
-                let model = QwenModel::load(qwen_config.clone())?;
+                let model = NativeModel::load(qwen_config.clone())?;
                 let mut session = ChatSession::new();
                 for h in &history {
                     session.push_user(&h.user_message);
@@ -619,10 +619,10 @@ impl Query {
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
                 use crate::native::{
-                    model::QwenModel,
+                    model::NativeModel,
                     chat::ChatSession,
                 };
-                let model = QwenModel::load(qwen_config.clone())?;
+                let model = NativeModel::load(qwen_config.clone())?;
                 let mut session = ChatSession::with_system(&composed.system);
                 for h in &history {
                     session.push_user(&h.user_message);

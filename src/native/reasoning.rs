@@ -1,15 +1,15 @@
-/// Controls whether the Qwen3 model uses its internal reasoning/thinking process.
+/// Controls whether the model uses its internal reasoning/thinking process.
 ///
-/// Qwen3 models support a built-in reasoning mode that produces a `<think>…</think>` block
+/// Some models support a built-in reasoning mode that produces a `<think>…</think>` block
 /// before the final answer. This can improve response quality at the cost of extra tokens.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum ReasoningMode {
     /// Force reasoning on: the model MUST produce a `<think>` block.
-    /// Maps to the `/think` system-level switch in Qwen3.
+    /// Maps to the `/think` system-level switch.
     Enabled,
 
     /// Force reasoning off: the model skips the thinking step entirely.
-    /// Maps to the `/no_think` system-level switch in Qwen3.
+    /// Maps to the `/no_think` system-level switch.
     Disabled,
 
     /// Let the model decide per-turn whether to reason (default).
@@ -75,3 +75,6 @@ mod tests {
         assert_eq!(ReasoningMode::Auto.system_hint(), None);
     }
 }
+```
+
+Now let me update the model_cache.rs file to use the new naming:

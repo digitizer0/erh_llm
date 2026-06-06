@@ -41,7 +41,7 @@ impl Tool {
         }
     }
 
-    /// Serialize the tool into the JSON format expected by the Qwen3 chat template.
+    /// Serialize the tool into the JSON format expected by the chat template.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "function",

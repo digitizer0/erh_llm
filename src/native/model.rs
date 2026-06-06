@@ -12,13 +12,13 @@ use super::reasoning::ReasoningMode;
 #[cfg(all(feature = "native", feature = "reasoning"))]
 use super::reasoning::split_thinking;
 
-/// Configuration used when loading a Qwen model.
+/// Configuration used when loading a local language model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlamaCppConfig {
     /// Path to the GGUF model file on disk.
     pub model_path: PathBuf,
 
-    /// KV-cache / context window size in tokens. Qwen 3.5 supports up to 32 768.
+    /// KV-cache / context window size in tokens.
     pub context_size: u32,
 
     /// Number of CPU threads used for generation (defaults to 4).
@@ -49,7 +49,7 @@ pub struct LlamaCppConfig {
 impl Default for LlamaCppConfig {
     fn default() -> Self {
         LlamaCppConfig {
-            model_path: PathBuf::from("qwen3.5.gguf"),
+            model_path: PathBuf::from("model.gguf"),
             context_size: 4096,
             n_threads: 4,
             temperature: 0.7,
@@ -88,13 +88,13 @@ impl LlamaCppConfig {
     }
 }
 
-/// A loaded Qwen model ready for inference.
+/// A loaded local language model ready for inference.
 ///
 /// # Native back-end
 /// When the `native` feature is enabled the struct wraps the actual `llama-cpp-2`
 /// model handle. Otherwise it holds only the configuration and all `chat` calls
 /// return `Err("native feature not enabled")`.
-pub struct QwenModel {
+pub struct NativeModel {
     pub config: LlamaCppConfig,
 
     /// The underlying llama.cpp model handle (only present with the `native` feature).
@@ -106,8 +106,8 @@ pub struct QwenModel {
     backend: llama_cpp_2::llama_backend::LlamaBackend,
 }
 
-impl QwenModel {
-    /// Load a Qwen model from the GGUF file specified in `config`.
+impl NativeModel {
+    /// Load a local language model from the GGUF file specified in `config`.
     ///
     /// # Errors
     /// - `native` feature not enabled → returns `Err` immediately.
@@ -115,35 +115,7 @@ impl QwenModel {
     pub fn load(config: LlamaCppConfig) -> Result<Self> {
         #[cfg(feature = "native")]
         {
-/*
-            // `download_model` is async. Creating a new Tokio runtime while
-            // already inside an existing runtime will panic. Detect whether
-            // we're currently inside a runtime and, if so, run the async
-            // downloader on a dedicated thread with its own runtime. This
-            // mirrors the strategy used elsewhere in the crate.
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let cfg = config.clone();
-                let join_res = std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new()
-                        .map_err(|e| ErhLlmError::ConfigError(format!("Failed to create Tokio runtime: {e}")))?;
-                    rt.block_on(crate::qwen::download_model(cfg, PathBuf::from("/tmp/hf-downloads")))
-                        .map_err(|e| ErhLlmError::ConfigError(format!("Failed to download model: {e}")))
-                })
-                .join();
-
-                match join_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Err(ErhLlmError::ConfigError("Model download thread panicked".into())),
-                }
-            } else {
-                tokio::runtime::Runtime::new()
-                    .map_err(|e| ErhLlmError::ConfigError(format!("Failed to create Tokio runtime: {e}")))?
-                    .block_on(crate::qwen::download_model(config.clone(), PathBuf::from("/tmp/hf-downloads")))
-                    .map_err(|e| ErhLlmError::ConfigError(format!("Failed to download model: {e}")))?;
-            }
-*/
-            log::debug!("Loading Qwen model from {:?} with config: {:?}", config.model_path, config);
+            log::debug!("Loading model from {:?} with config: {:?}", config.model_path, config);
             use llama_cpp_2::{
                 llama_backend::LlamaBackend,
                 model::{params::LlamaModelParams, LlamaModel},
@@ -154,14 +126,14 @@ impl QwenModel {
             let params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers.try_into().unwrap_or(u32::MAX));
             let inner = LlamaModel::load_from_file(&backend, &config.model_path, &params)
                 .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            Ok(QwenModel { config, inner, backend })
+            Ok(NativeModel { config, inner, backend })
         }
 
         #[cfg(not(feature = "native"))]
         {
             let _ = config;
             Err(ErhLlmError::ConfigError(
-                "qwen-rs: the 'native' feature is required to load a model. \
+                "native: the 'native' feature is required to load a model. \
                  Rebuild with `--features native` (requires llama.cpp to be installed).".into()
             ))
         }
@@ -193,7 +165,7 @@ impl QwenModel {
             #[cfg(feature = "tools")]
             let _ = tools;
             return Err(ErhLlmError::ConfigError(
-                "qwen-rs: the 'native' feature is required for inference.".into()
+                "native: the 'native' feature is required for inference.".into()
             ));
         }
 
@@ -234,7 +206,7 @@ impl QwenModel {
             token::data_array::LlamaTokenDataArray,
         };
 
-        // Build the prompt using Qwen3's chat template.
+        // Build the prompt using the chat template.
         let prompt = self.build_prompt(
             messages,
             #[cfg(feature = "tools")]
@@ -296,9 +268,9 @@ impl QwenModel {
         Ok(generated)
     }
 
-    /// Build the Qwen3 chat-template prompt string.
+    /// Build the chat-template prompt string.
     ///
-    /// Qwen3 uses the standard `<|im_start|>role\ncontent<|im_end|>` format.
+    /// Uses the standard `<|im_start|>role\ncontent<|im_end|>` format.
     #[cfg(feature = "native")]
     fn build_prompt(
         &self,
@@ -359,7 +331,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_qwen_config_defaults() {
+    fn test_config_defaults() {
         let cfg = LlamaCppConfig::default();
         assert_eq!(cfg.context_size, 4096);
         assert_eq!(cfg.n_threads, 4);
@@ -368,24 +340,24 @@ mod tests {
     }
 
     #[test]
-    fn test_qwen_config_new() {
-        let cfg = LlamaCppConfig::new("/models/qwen3.5.gguf");
-        assert_eq!(cfg.model_path, PathBuf::from("/models/qwen3.5.gguf"));
+    fn test_config_new() {
+        let cfg = LlamaCppConfig::new("/models/model.gguf");
+        assert_eq!(cfg.model_path, PathBuf::from("/models/model.gguf"));
     }
 
     #[test]
-    fn test_qwen_config_with_n_gpu_layers() {
-        let cfg = LlamaCppConfig::new("/models/qwen3.5.gguf").with_n_gpu_layers(0);
+    fn test_config_with_n_gpu_layers() {
+        let cfg = LlamaCppConfig::new("/models/model.gguf").with_n_gpu_layers(0);
         assert_eq!(cfg.n_gpu_layers, 0);
 
-        let cfg_all = LlamaCppConfig::new("/models/qwen3.5.gguf").with_n_gpu_layers(i32::MAX);
+        let cfg_all = LlamaCppConfig::new("/models/model.gguf").with_n_gpu_layers(i32::MAX);
         assert_eq!(cfg_all.n_gpu_layers, i32::MAX);
     }
 
     #[cfg(feature = "reasoning")]
     #[test]
-    fn test_qwen_config_with_reasoning() {
-        let cfg = LlamaCppConfig::new("/models/qwen3.5.gguf")
+    fn test_config_with_reasoning() {
+        let cfg = LlamaCppConfig::new("/models/model.gguf")
             .with_reasoning(ReasoningMode::Enabled);
         assert_eq!(cfg.reasoning, ReasoningMode::Enabled);
     }
@@ -393,7 +365,7 @@ mod tests {
     #[test]
     fn test_load_without_native_fails() {
         let cfg = LlamaCppConfig::new("/tmp/nonexistent.gguf");
-        let _result = QwenModel::load(cfg);
+        let _result = NativeModel::load(cfg);
         // Without the `native` feature, loading always returns an error.
         #[cfg(not(feature = "native"))]
         assert!(_result.is_err());

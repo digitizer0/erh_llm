@@ -49,7 +49,7 @@ struct ChatRequest {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<ModelOptions>,
-    /// Set to false to suppress chain-of-thought / thinking output (qwen3, deepseek-r1, etc.)
+    /// Set to false to suppress chain-of-thought / thinking output (qwen3 and deepseek-r1, etc.)
     #[serde(skip_serializing_if = "Option::is_none")]
     think: Option<bool>,
     #[cfg(feature = "tools")]

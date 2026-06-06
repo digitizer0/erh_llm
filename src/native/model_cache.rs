@@ -3,15 +3,15 @@ use tokio::{sync::Mutex, task, time::sleep};
 
 use crate::errors::Result;
 
-use crate::native::{LlamaCppConfig, QwenModel};
+use crate::native::{MyLlamaCppConfig, NativeModel};
 
 /// Default time-to-live for cached models: 5 minutes (matching ollama's default)
 pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 
-/// A small async TTL cache for keeping loaded `QwenModel` instances alive
+/// A small async TTL cache for keeping loaded `NativeModel` instances alive
 /// (for example to retain GPU memory) for a limited time.
 pub struct ModelCache {
-    inner: Arc<Mutex<HashMap<String, (Arc<QwenModel>, Instant)>>>,
+    inner: Arc<Mutex<HashMap<String, (Arc<NativeModel>, Instant)>>>,
 }
 
 impl ModelCache {
@@ -21,14 +21,14 @@ impl ModelCache {
     }
 
     /// Load a model (if not already present) and keep it in the cache for at least `ttl`.
-    /// Returns an `Arc<QwenModel>` the caller can clone to extend lifetime beyond `ttl`.
+    /// Returns an `Arc<NativeModel>` the caller can clone to extend lifetime beyond `ttl`.
     /// If `ttl` is `None`, `DEFAULT_TTL` is used.
     pub async fn load_and_hold(
         &self,
         key: impl Into<String>,
-        config: LlamaCppConfig,
+        config: MyLlamaCppConfig,
         ttl: Option<Duration>,
-    ) -> Result<Arc<QwenModel>> {
+    ) -> Result<Arc<NativeModel>> {
         let key = key.into();
         let ttl = ttl.unwrap_or(DEFAULT_TTL);
 
@@ -42,7 +42,7 @@ impl ModelCache {
         }
 
         // Load model in a blocking thread if the loader is synchronous
-        let loaded = task::spawn_blocking(move || QwenModel::load(config))
+        let loaded = task::spawn_blocking(move || NativeModel::load(config))
             .await
             .map_err(|e| crate::errors::ErhLlmError::Unknown(e.to_string()))?
             .map_err(|e| e)?;
@@ -74,7 +74,7 @@ impl ModelCache {
 
     /// Convenience helper to mark a model as the "most-recent" model and keep
     /// it alive for the default TTL (5 minutes). This mirrors ollama's default.
-    pub async fn load_most_recent(&self, config: LlamaCppConfig) -> Result<Arc<QwenModel>> {
+    pub async fn load_most_recent(&self, config: MyLlamaCppConfig) -> Result<Arc<NativeModel>> {
         self.load_and_hold("most-recent", config, Some(DEFAULT_TTL)).await
     }
 
