@@ -9,6 +9,7 @@ This document provides instructions for testing the `erh_llm` project, including
 - [Prerequisites](#prerequisites)
 - [Unit Tests](#unit-tests)
 - [Integration Tests](#integration-tests)
+- [HuggingFace Model Download Tests](#huggingface-model-download-tests)
 - [Downloading Model Files](#downloading-model-files)
 - [Running Tests](#running-tests)
 - [Performance Benchmarking](#performance-benchmarking)
@@ -65,6 +66,87 @@ To test the `LlamaCppEmbeddingProvider` with a real model file:
    ```sh
    cargo test --features native
    ```
+
+---
+
+## HuggingFace Model Download Tests
+
+The library includes comprehensive tests for the HuggingFace model download functionality located in `src/native/mod.rs`. These tests verify:
+
+### Authentication Tests
+
+1. **No Token Test** (`test_download_model_no_token`):
+   - Verifies that download fails with a clear error when no HuggingFace token is set
+   - Tests all three supported environment variables: `HUGGINGFACE_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, `HF_TOKEN`
+
+2. **Token Recognition Tests**:
+   - `test_download_model_with_huggingface_token`: Verifies `HUGGINGFACE_TOKEN` is recognized
+   - `test_download_model_with_hf_hub_token`: Verifies `HUGGINGFACE_HUB_TOKEN` is recognized
+   - `test_download_model_with_hf_token`: Verifies `HF_TOKEN` is recognized
+
+### Error Handling Tests
+
+3. **Invalid Model Test** (`test_download_model_invalid_model`):
+   - Tests error handling with invalid authentication tokens
+   - Verifies errors are returned as appropriate error types (`ConfigError` or `Unknown`)
+
+4. **Directory Creation Test** (`test_download_model_creates_directory`):
+   - Ensures the download process handles directory creation appropriately
+
+### Running HuggingFace Download Tests
+
+To run all HuggingFace download tests:
+
+```sh
+cargo test --package erh_llm download_model --features native -- --nocapture
+```
+
+To run a specific download test:
+
+```sh
+cargo test --package erh_llm test_download_model_no_token --features native -- --nocapture
+```
+
+To run the nomic-embed model download test (requires a valid HuggingFace token):
+
+```sh
+cargo test --package erh_llm test_download_nomic_embed_model --features native -- --nocapture
+```
+
+### Setting Up for Integration Tests
+
+Some tests require a valid HuggingFace token to run properly. To enable full integration testing:
+
+1. Create a HuggingFace account at [huggingface.co](https://huggingface.co)
+2. Generate an access token from your account settings
+3. Set one of the environment variables:
+   ```sh
+   export HUGGINGFACE_TOKEN="your_token_here"
+   # OR
+   export HUGGINGFACE_HUB_TOKEN="your_token_here"
+   # OR
+   export HF_TOKEN="your_token_here"
+   ```
+
+Tests that require a real token will be skipped if no token is available, ensuring tests can run in environments without authentication.
+
+### Nomic-Embed Model Download Test
+
+The `test_download_nomic_embed_model` test performs a complete integration test by:
+
+1. **Downloading** the `nomic-ai/nomic-embed-text-v1.5-GGUF` model (Q4_K_M quantization)
+2. **Verifying file existence** - Ensures the file was actually downloaded
+3. **Checking file size** - Validates the file size is reasonable (70-90 MB for Q4_K_M)
+4. **Validating GGUF format** - Reads and verifies the GGUF magic bytes (`GGUF`)
+5. **Confirming filename** - Ensures the downloaded file has the correct name
+
+This test is useful for:
+- Verifying the HuggingFace download functionality works end-to-end
+- Testing with a real, public model repository
+- Validating GGUF file integrity after download
+- Ensuring proper cleanup of downloaded files
+
+**Note**: This test downloads approximately 80 MB and will be skipped if no HuggingFace token is available.
 
 ---
 
