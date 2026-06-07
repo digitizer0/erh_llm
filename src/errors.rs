@@ -71,6 +71,16 @@ pub enum ErhLlmError {
     // ── Generic catch-all ──────────────────────────────────────────────────
     #[error("Unknown error: {0}")]
     Unknown(String),
+
+    /// A Hugging Face Hub error.
+    #[error("Hugging Face error: {0}")]
+    HuggingFaceError(String),
 }
 
 pub type Result<T> = std::result::Result<T, ErhLlmError>;
+
+impl From<huggingface_hub::error::HFError> for ErhLlmError {
+    fn from(err: huggingface_hub::error::HFError) -> Self {
+        ErhLlmError::HuggingFaceError(err.to_string())
+    }
+}

@@ -75,6 +75,3 @@ mod tests {
         assert_eq!(ReasoningMode::Auto.system_hint(), None);
     }
 }
-```
-
-Now let me update the model_cache.rs file to use the new naming:
