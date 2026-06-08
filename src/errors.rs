@@ -29,7 +29,20 @@ pub enum ErhLlmError {
     /// A MySQL database error.
     #[cfg(feature = "mysql_hist")]
     #[error("MySQL error: {0}")]
-    MysqlError(#[from] mysql::Error),
+    MySqlError(#[from] mysql::Error),
+
+    // ── Queue errors ───────────────────────────────────────────────────────
+    /// A queue is full and cannot accept more requests.
+    #[error("Queue is full")]
+    QueueFull,
+
+    /// A queue operation error.
+    #[error("Queue error: {0}")]
+    QueueError(String),
+
+    /// A timeout occurred during queue operation.
+    #[error("Timeout error: {0}")]
+    TimeoutError(String),
 
     /// A Tiberius (MSSQL) database error.
     #[cfg(feature = "mssql_hist")]

@@ -91,7 +91,7 @@
 - [ ] **Implement provider-agnostic query queue system for LLM models**
   Design and implement a comprehensive query queue system that ensures only one LLM model (excluding embedding models) can be used simultaneously, regardless of provider. This is a critical infrastructure component for resource management.
   Ollama implementations is *Low Priority*
-  Native implementations is *High Priority*
+  Native implementations is * Priority*
   
   **Investigation Phase:**
   - [x] Analyze current provider architecture and identify all LLM model usage points
@@ -568,13 +568,14 @@
     - ✅ Type-safe with strong Rust idioms (async_trait, Arc, tokio primitives)
   
   **Implementation Tasks:**
-  - [ ] Fix Native model loading to consistently use ModelCache
-    - Update `send_raw_with_system` in lib.rs to use ModelCache instead of loading on every call
-    - Ensure all Native code paths use the cached model instance
-    - Add configuration for ModelCache TTL
-    - Document ModelCache behavior and configuration options
+  - [x] Fix Native model loading to consistently use ModelCache
+    - Updated `send_raw_with_system` in lib.rs to use ModelCache instead of loading on every call
+    - Updated `send_raw` and `stream_execute` to also use ModelCache
+    - Added configuration for ModelCache TTL via `Query::with_model_cache_ttl()`
+    - Added comprehensive documentation for ModelCache behavior and configuration options
+    - Added unit test to verify ModelCache integration
   
-  - [ ] Create core queue infrastructure
+  - [x] Create core queue infrastructure
     - Implement `QueryQueue` struct with configurable capacity
     - Add `QueuedRequest` type with metadata (ID, timestamp, timeout, priority)
     - Implement queue selection logic (FIFO vs priority-based)

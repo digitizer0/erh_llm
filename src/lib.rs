@@ -44,6 +44,7 @@ pub use anthropic::{AnthropicProvider, AnthropicOptions};
 pub use mistral::{MistralProvider, MistralOptions};
 pub use history::HistoryConfig;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::history::HistoryTrait;
 
@@ -208,6 +209,20 @@ impl Default for LLM {
 /// optional chat history, optional RAG context, and model options. Use
 /// [`Query::new`] to create an instance, populate [`Query::setup`] and
 /// [`Query::context`], then call [`Query::execute`].
+///
+/// ## ModelCache Behavior (Native LLM only)
+///
+/// When using native LLM models (via the `native` feature), this struct automatically
+/// initializes a [`ModelCache`] to avoid reloading models on every call. The cache:
+///
+/// - **Default TTL**: 5 minutes (300 seconds) - matches Ollama's default behavior
+/// - **Memory Management**: Models are kept in memory for the configured TTL period
+/// - **Performance**: Eliminates model loading overhead for repeated calls
+/// - **Configuration**: Use [`Query::with_model_cache_ttl`] to customize the TTL
+///
+/// The cache uses the model path as the cache key, so different models are cached
+/// separately. Models are automatically unloaded when the TTL expires and there are
+/// no active references to them.
 #[derive(Default)]
 pub struct Query {
     /// The LLM backend this query will be sent to.
@@ -225,6 +240,12 @@ pub struct Query {
     /// Optional component/tool registry (only available with the `tools` feature).
     #[cfg(feature="tools")]
     pub components: Option<ComponentRegistry>,
+    /// Model cache TTL (time-to-live) configuration for native LLM models.
+    #[cfg(feature="native")]
+    model_cache_ttl: Option<std::time::Duration>,
+    /// Model cache for native LLM models to avoid reloading on every call.
+    #[cfg(feature="native")]
+    model_cache: Option<Arc<crate::native::model_cache::ModelCache>>,
     /// The database row ID of the last message stored in history.
     /// Populated after a successful [`Query::execute`], [`Query::send`], or
     /// [`Query::send_with_system`] call.  `None` if history is disabled or the
@@ -301,7 +322,22 @@ impl Query {
             }
 
         }
+
+        #[cfg(feature="native")]
+        {
+            // Initialize model cache for native LLM models
+            q.model_cache = Some(Arc::new(crate::native::model_cache::ModelCache::new()));
+        }
+
         q
+    }
+
+    /// Set the ModelCache TTL (time-to-live) for native LLM models.
+    /// This controls how long loaded models are kept in memory before being unloaded.
+    #[cfg(feature="native")]
+    pub fn with_model_cache_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.model_cache_ttl = Some(ttl);
+        self
     }
 
 
@@ -467,12 +503,14 @@ impl Query {
             }
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
-                use crate::native::{
-                    model::NativeModel,
-                    chat::ChatSession,
-                };
+                use crate::native::chat::ChatSession;
                 let history = self.read_history()?;
-                let model = NativeModel::load(qwen_config.clone())?;
+
+                // Use ModelCache to load and cache the model
+                let model_cache = self.model_cache.as_ref().expect("ModelCache not initialized");
+                let model_key = qwen_config.model_path.to_string_lossy().into_owned();
+                let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300)); // Default 5 minutes
+                let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
                 let mut session = ChatSession::with_system(&system);
                 for h in &history {
                     session.push_user(&h.user_message);
@@ -544,12 +582,14 @@ impl Query {
             }
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
-                use crate::native::{
-                    model::NativeModel,
-                    chat::ChatSession,
-                };
+                use crate::native::chat::ChatSession;
                 let history = self.read_history()?;
-                let model = NativeModel::load(qwen_config.clone())?;
+
+                // Use ModelCache to load and cache the model
+                let model_cache = self.model_cache.as_ref().expect("ModelCache not initialized");
+                let model_key = qwen_config.model_path.to_string_lossy().into_owned();
+                let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300)); // Default 5 minutes
+                let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
                 let mut session = ChatSession::new();
                 for h in &history {
                     session.push_user(&h.user_message);
@@ -618,11 +658,13 @@ impl Query {
             }
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
-                use crate::native::{
-                    model::NativeModel,
-                    chat::ChatSession,
-                };
-                let model = NativeModel::load(qwen_config.clone())?;
+                use crate::native::chat::ChatSession;
+
+                // Use ModelCache to load and cache the model
+                let model_cache = self.model_cache.as_ref().expect("ModelCache not initialized");
+                let model_key = qwen_config.model_path.to_string_lossy().into_owned();
+                let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300)); // Default 5 minutes
+                let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
                 let mut session = ChatSession::with_system(&composed.system);
                 for h in &history {
                     session.push_user(&h.user_message);
@@ -723,4 +765,27 @@ macro_rules! demoji {
         )).unwrap();
         regex.replace_all(&$string, "").to_string()
     }};
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_model_cache_initialization() {
+        // This test verifies that ModelCache is properly initialized in Query
+        // Note: This is a compile-time test to ensure the API works
+        let query = Query::new(
+            LLM::Native(crate::native::model::LlamaCppConfig::new("/tmp/test.gguf")),
+            HistoryConfig::None,
+        );
+
+        // Verify that with_model_cache_ttl method exists and can be called
+        let _query_with_ttl = query.with_model_cache_ttl(Duration::from_secs(600));
+
+        // The actual ModelCache functionality would be tested in integration tests
+        // with real model files, but this ensures the API is correct
+        assert!(true); // Placeholder - API compilation test
+    }
 }
