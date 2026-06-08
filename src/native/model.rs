@@ -201,10 +201,10 @@ impl NativeModel {
     ) -> Result<String> {
         use llama_cpp_2::{
             context::params::LlamaContextParams,
-            model::Special,
             sampling::LlamaSampler,
             token::data_array::LlamaTokenDataArray,
         };
+        use encoding_rs::UTF_8;
 
         // Build the prompt using the chat template.
         let prompt = self.build_prompt(
@@ -250,9 +250,12 @@ impl NativeModel {
             if token == self.inner.token_eos() {
                 break;
             }
-            #[allow(deprecated)]
-            generated.push_str(&self.inner.token_to_str(token, Special::Tokenize)
-                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?);
+
+            // Convert token to string using token_to_piece with a UTF-8 decoder
+            let mut utf8_decoder = UTF_8.new_decoder();
+            let token_str = self.inner.token_to_piece(token, &mut utf8_decoder, false, None)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            generated.push_str(&token_str);
 
             batch.clear();
             batch.add(token, n_cur, &[0], true)

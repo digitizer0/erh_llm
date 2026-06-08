@@ -626,6 +626,7 @@ version = "0.4.0"
 dependencies = [
  "async-trait",
  "criterion",
+ "encoding_rs",
  "futures",
  "huggingface-hub",
  "llama-cpp-2",
