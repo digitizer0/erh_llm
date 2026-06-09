@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use llama_cpp_2::{
     context::params::LlamaContextParams,
-    llama_backend::LlamaBackend,
     model::LlamaModel,
     model::params::LlamaModelParams,
 };
 
 use super::{EmbeddingError, EmbeddingProvider};
+use crate::native::backend::get_global_backend;
 
 /// Pooling strategy for embedding generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,9 +153,6 @@ pub struct LlamaCppEmbeddingProvider {
     model: Arc<LlamaModel>,
     /// Configuration settings for the provider.
     config: LlamaCppConfig,
-    /// The llama.cpp backend. This must be kept alive for the lifetime of the provider
-    /// as the model and contexts depend on it. Dropping this would invalidate the model.
-    backend: LlamaBackend,
 }
 
 impl LlamaCppEmbeddingProvider {
@@ -167,19 +164,18 @@ impl LlamaCppEmbeddingProvider {
     /// # Returns
     /// A new `LlamaCppEmbeddingProvider` or an `EmbeddingError` if initialization fails.
     pub fn new(config: LlamaCppConfig) -> Result<Self, EmbeddingError> {
-        let backend = LlamaBackend::init()
-            .map_err(|e| EmbeddingError::ModelError(format!("Failed to initialize backend: {}", e)))?;
+        let backend = get_global_backend()
+            .map_err(|e| EmbeddingError::ModelError(format!("Failed to get global backend: {}", e)))?;
 
         let mut model_params = LlamaModelParams::default();
         model_params = model_params.with_n_gpu_layers(0); // Disable GPU for now
 
-        let model = LlamaModel::load_from_file(&backend, &config.model_path, &model_params)
+        let model = LlamaModel::load_from_file(backend, &config.model_path, &model_params)
             .map_err(|e| EmbeddingError::LlamaModelLoadError(e.to_string()))?;
 
         Ok(Self {
             model: Arc::new(model),
             config,
-            backend,
         })
     }
 
@@ -213,7 +209,9 @@ impl EmbeddingProvider for LlamaCppEmbeddingProvider {
         context_params = context_params.with_n_ctx(Some(std::num::NonZeroU32::new(self.config.n_ctx as u32).unwrap()));
         context_params = context_params.with_embeddings(self.config.embedding);
 
-        let mut context = self.model.new_context(&self.backend, context_params)
+        let backend = get_global_backend()
+            .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get global backend: {}", e)))?;
+        let mut context = self.model.new_context(backend, context_params)
             .map_err(|e| EmbeddingError::LlamaContextLoadError(e.to_string()))?;
 
         let tokens = self.tokenize(input)?;

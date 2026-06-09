@@ -2,14 +2,15 @@ use std::path::PathBuf;
 
 use crate::errors::{ErhLlmError, Result};
 
+use super::backend::get_global_backend;
+
 #[cfg(feature = "tools")]
 use super::tool::Tool;
 use super::chat::ChatMessage;
-#[cfg(feature = "native")]
 use super::chat::ChatRole;
 #[cfg(feature = "reasoning")]
 use super::reasoning::ReasoningMode;
-#[cfg(all(feature = "native", feature = "reasoning"))]
+#[cfg(feature = "reasoning")]
 use super::reasoning::split_thinking;
 
 /// Configuration used when loading a local language model.
@@ -94,16 +95,19 @@ impl LlamaCppConfig {
 /// When the `native` feature is enabled the struct wraps the actual `llama-cpp-2`
 /// model handle. Otherwise it holds only the configuration and all `chat` calls
 /// return `Err("native feature not enabled")`.
+///
+/// # Backend Sharing
+/// Multiple `NativeModel` instances automatically share a single global llama.cpp
+/// backend (managed by the `backend` module). This prevents the `BackendAlreadyInitialized`
+/// error that would occur if each model tried to initialize its own backend.
+/// The backend is initialized lazily on first model load and reused for all subsequent
+/// models and embedding providers.
 pub struct NativeModel {
     pub config: LlamaCppConfig,
 
     /// The underlying llama.cpp model handle (only present with the `native` feature).
     #[cfg(feature = "native")]
     inner: llama_cpp_2::model::LlamaModel,
-
-    /// The llama.cpp backend handle (only present with the `native` feature).
-    #[cfg(feature = "native")]
-    backend: llama_cpp_2::llama_backend::LlamaBackend,
 }
 
 impl NativeModel {
@@ -113,30 +117,16 @@ impl NativeModel {
     /// - `native` feature not enabled → returns `Err` immediately.
     /// - File not found / unsupported format when using the native back-end.
     pub fn load(config: LlamaCppConfig) -> Result<Self> {
-        #[cfg(feature = "native")]
-        {
-            log::debug!("Loading model from {:?} with config: {:?}", config.model_path, config);
-            use llama_cpp_2::{
-                llama_backend::LlamaBackend,
-                model::{params::LlamaModelParams, LlamaModel},
-            };
+        log::debug!("Loading model from {:?} with config: {:?}", config.model_path, config);
+        use llama_cpp_2::{
+            model::{params::LlamaModelParams, LlamaModel},
+        };
 
-            let backend = LlamaBackend::init()
-                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            let params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers.try_into().unwrap_or(u32::MAX));
-            let inner = LlamaModel::load_from_file(&backend, &config.model_path, &params)
-                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            Ok(NativeModel { config, inner, backend })
-        }
-
-        #[cfg(not(feature = "native"))]
-        {
-            let _ = config;
-            Err(ErhLlmError::ConfigError(
-                "native: the 'native' feature is required to load a model. \
-                 Rebuild with `--features native` (requires llama.cpp to be installed).".into()
-            ))
-        }
+        let backend = get_global_backend()?;
+        let params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers.try_into().unwrap_or(u32::MAX));
+        let inner = LlamaModel::load_from_file(backend, &config.model_path, &params)
+            .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+        Ok(NativeModel { config, inner })
     }
 
     /// Run a single chat completion round.
@@ -159,41 +149,25 @@ impl NativeModel {
         #[cfg(feature = "tools")] tools: &[Tool],
         #[cfg(not(feature = "tools"))] _tools: &[()],
     ) -> Result<ChatMessage> {
-        #[cfg(not(feature = "native"))]
-        {
-            let _ = messages;
+        let raw = self.generate_raw(
+            messages,
             #[cfg(feature = "tools")]
-            let _ = tools;
-            return Err(ErhLlmError::ConfigError(
-                "native: the 'native' feature is required for inference.".into()
-            ));
-        }
+            tools,
+        )?;
 
-        #[cfg(feature = "native")]
+        #[cfg(feature = "reasoning")]
         {
-            let raw = self.generate_raw(
-                messages,
-                #[cfg(feature = "tools")]
-                tools,
-            )?;
-
-            #[cfg(feature = "reasoning")]
-            {
-                let (thinking, answer) = split_thinking(&raw);
-                let mut msg = ChatMessage::assistant(answer);
-                msg.reasoning = thinking;
-                Ok(msg)
-            }
-
-            #[cfg(not(feature = "reasoning"))]
-            Ok(ChatMessage::assistant(raw))
+            let (thinking, answer) = split_thinking(&raw);
+            let mut msg = ChatMessage::assistant(answer);
+            msg.reasoning = thinking;
+            Ok(msg)
         }
+
+        #[cfg(not(feature = "reasoning"))]
+        Ok(ChatMessage::assistant(raw))
     }
 
     /// Low-level token-by-token generation using the llama.cpp back-end.
-    ///
-    /// Only compiled when the `native` feature is enabled.
-    #[cfg(feature = "native")]
     fn generate_raw(
         &self,
         messages: &[ChatMessage],
@@ -215,9 +189,11 @@ impl NativeModel {
 
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
-            .with_n_threads(self.config.n_threads.try_into().unwrap_or(4));
+            .with_n_threads(self.config.n_threads.try_into().unwrap_or(4))
+            .with_n_batch(2048);
 
-        let mut ctx = self.inner.new_context(&self.backend, ctx_params)
+        let backend = get_global_backend()?;
+        let mut ctx = self.inner.new_context(backend, ctx_params)
             .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
 
         let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)
@@ -274,7 +250,6 @@ impl NativeModel {
     /// Build the chat-template prompt string.
     ///
     /// Uses the standard `<|im_start|>role\ncontent<|im_end|>` format.
-    #[cfg(feature = "native")]
     fn build_prompt(
         &self,
         messages: &[ChatMessage],
@@ -332,6 +307,7 @@ impl NativeModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    //use crate::native::backend;
 
     #[test]
     fn test_config_defaults() {
@@ -363,14 +339,5 @@ mod tests {
         let cfg = LlamaCppConfig::new("/models/model.gguf")
             .with_reasoning(ReasoningMode::Enabled);
         assert_eq!(cfg.reasoning, ReasoningMode::Enabled);
-    }
-
-    #[test]
-    fn test_load_without_native_fails() {
-        let cfg = LlamaCppConfig::new("/tmp/nonexistent.gguf");
-        let _result = NativeModel::load(cfg);
-        // Without the `native` feature, loading always returns an error.
-        #[cfg(not(feature = "native"))]
-        assert!(_result.is_err());
     }
 }

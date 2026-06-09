@@ -47,6 +47,8 @@ pub mod reasoning;
 pub mod tool;
 pub mod model_cache;
 
+pub mod backend;
+
 use std::path::PathBuf;
 
 // Convenience re-exports for the most commonly used types.
