@@ -1,13 +1,95 @@
 # erh_llm
 
-`erh_llm` is a Rust-based library and toolkit for working with large language models (LLMs) in retrieval-augmented generation (RAG) and conversational AI scenarios. It provides modules for prompt engineering, document handling, and memory management, supporting both in-memory and database-backed chat histories. The repository is designed to help developers build, experiment with, and deploy LLM-powered applications, including chatbots and RAG systems, with a focus on extensibility and integration.
+`erh_llm` is a Rust-based library and toolkit for building LLM-powered applications with a focus on retrieval-augmented generation (RAG) and conversational AI. The project provides modular components for embedding generation, prompt engineering, document management, and memory backends, enabling developers to create scalable and extensible LLM workflows.
 
 ## Features
-- Modular architecture for LLM interaction and RAG workflows
-- Prompt engineering utilities
-- Document and context management
-- Pluggable memory/history backends (in-memory, MySQL, SQLite)
-- Example code and documentation for quick start
+
+### Current Capabilities
+- **Embedding Generation**: Unified interface for generating embeddings using Ollama and `llama-cpp` backends.
+- **Prompt Engineering**: Utilities for crafting and managing prompts for LLM interactions.
+- **Document Management**: Tools for handling documents and context in RAG workflows.
+- **Memory Backends**: Pluggable storage for chat history (in-memory, MySQL, SQLite).
+- **Infrastructure**: Reproducible development environments using Nix flake and direnv.
+- **Testing Framework**: Comprehensive unit and integration tests for all components.
+
+### Planned Enhancements
+- **Additional Embedding Providers**: Support for Mistral and Anthropic APIs.
+- **Operation Queueing System**: Priority-based queueing for LLM queries, embeddings, and tool calls with configurable rate limits and resource management.
+- **Enhanced Testing**: Performance benchmarks, edge case testing, and tool-call validation.
+- **Improved Documentation**: Provider-specific configuration guides, usage examples, and model download instructions.
+
+## Roadmap
+
+### Short-Term Goals
+- Implement Mistral and Anthropic embedding providers.
+- Develop a unified embedding client for seamless provider switching.
+- Add comprehensive testing for all embedding providers.
+- Expand documentation with usage examples and configuration guides.
+
+### Long-Term Goals
+- Build a priority-based operation queueing system for managing LLM queries, embeddings, and tool calls.
+- Implement rate limiting and resource management for external API providers.
+- Add GPU acceleration support for local model inference.
+- Create a training dataset exporter for generating labeled interaction datasets.
 
 ## Getting Started
-See the documentation and example code in the repository for usage instructions and integration tips.
+
+### Prerequisites
+- Rust (latest stable version)
+- Nix (optional, for reproducible environments)
+- direnv (optional, for environment management)
+
+### Installation
+1. Clone the repository:
+   ```sh
+   git clone https://github.com/yourusername/erh_llm.git
+   cd erh_llm
+   ```
+
+2. Build the project:
+   ```sh
+   cargo build --release
+   ```
+
+3. (Optional) Set up the development environment using Nix:
+   ```sh
+   nix develop
+   ```
+
+### Configuration
+Configure the library using environment variables or a configuration file. Example:
+```toml
+[embedding_providers.ollama]
+enabled = true
+base_url = "http://localhost:11434"
+
+[embedding_providers.llama_cpp]
+enabled = true
+model_path = "/path/to/model.gguf"
+```
+
+### Usage
+Here’s a basic example of generating embeddings using the Ollama provider:
+```rust
+use erh_llm::embedding::providers::ollama::OllamaProvider;
+use erh_llm::embedding::EmbeddingProvider;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = OllamaProvider::new("http://localhost:11434", "llama3");
+    let embeddings = provider.generate_embeddings("Hello, world!").await?;
+    println!("Embeddings: {:?}", embeddings);
+    Ok(())
+}
+```
+
+For more examples, see the `examples/` directory in the repository.
+
+## Contributing
+Contributions are welcome! Please open an issue or submit a pull request for any bugs, features, or improvements.
+
+## License
+This project is licensed under the MIT License. See the `LICENSE` file for details.
+```
+
+Now, let's update the `AGENTS.md` file to reflect the ongoing and planned tasks.

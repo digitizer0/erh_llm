@@ -1,114 +1,178 @@
+
 # ERH_LLM Agent Guide
 
 ## Project Overview
 
-`erh_llm` is a Rust-based library and toolkit designed to facilitate interactions with large language models (LLMs) in retrieval-augmented generation (RAG) and conversational AI scenarios. The system provides:
+`erh_llm` is a Rust-based library and toolkit designed to facilitate the development of intelligent, LLM-powered applications. The system provides a modular and extensible foundation for retrieval-augmented generation (RAG), prompt engineering, document management, and memory backends. Key components include:
 
-1. **Embedding Generation**: Unified interface for generating embeddings using various backends (Ollama, llama-cpp, Mistral, Anthropic)
-2. **Prompt Engineering**: Utilities for crafting and managing prompts for LLM interactions
-3. **Document Management**: Tools for handling documents and context in RAG workflows
-4. **Memory Backends**: Pluggable storage for chat history (in-memory, MySQL, SQLite)
-5. **Infrastructure**: Reproducible development environments using Nix flake and direnv
-6. **Testing Framework**: Comprehensive unit and integration tests for all components
+1. **Embedding Generation**:
+   - Unified interface for generating embeddings using various backends (Ollama, `llama-cpp`, with planned support for Mistral, Anthropic, and others).
+   - Support for both local and API-based providers.
+   - Ongoing work to expand provider support and optimize performance.
 
-## Working with TODO.md
+2. **Prompt Engineering**:
+   - Utilities for crafting, managing, and optimizing prompts for LLM interactions.
+   - Support for dynamic prompt templates and context injection.
 
-The [`TODO.md`](/TODO.md) file serves as the central task tracking document for the project, following this structure:
+3. **Document Management**:
+   - Tools for handling documents, context, and metadata in RAG workflows.
+   - Planned enhancements for document chunking, embedding, and retrieval.
 
-### Task Management Workflow
+4. **Memory Backends**:
+   - Pluggable storage for chat history, supporting in-memory, MySQL, and SQLite backends.
+   - Future work to expand backend support and improve performance.
 
-1. **Task Identification**:
-   - All tasks are listed under "Unfinished Tasks" as checkbox items
-   - Each task has a clear title and detailed requirements
+5. **Operation Queueing System**:
+   - Priority-based queueing for LLM queries, embeddings, and tool calls (in development).
+   - Support for rate limiting, resource constraints, and load balancing.
 
-2. **Task Completion**:
-   - Verify no dependencies exist in other tasks
-   - Implement all specified requirements
-   - Add configuration options to relevant configuration files
-   - Include comprehensive tests for new functionality
-   - Maintain backward compatibility for API changes
+6. **Infrastructure**:
+   - Reproducible development environments using Nix flake and direnv.
+   - Ongoing improvements to CI/CD pipelines and testing frameworks.
 
-3. **Task Finalization**:
-   - Mark as complete with `[x]` checkbox
-   - Move entire task block to "Completed Tasks" section
-   - Add completion date in parentheses after title
-   - Preserve original task structure
+7. **Testing and Validation**:
+   - Comprehensive unit and integration tests for all components.
+   - Planned performance benchmarks and edge case testing.
 
-4. **Task Creation**:
-   - Add new tasks to "Unfinished Tasks" section
-   - Follow existing format with clear requirements
-   - Include technical details and configuration needs
-   - Break complex tasks into sub-items with acceptance criteria
+## Key Implementation Areas
 
-### Key Implementation Areas
+### Embedding Providers
+- **Current State**:
+  - Implemented providers: Ollama, `llama-cpp`.
+  - Unified interface for generating embeddings with consistent error handling.
+  - Support for synchronous and asynchronous operations.
 
-1. **Embedding Providers**:
-   - Implement new providers following the `EmbeddingProvider` trait
-   - Ensure consistent error handling across all providers
-   - Add unit tests with mocked responses
-   - Create integration tests with real API keys
-   - Support both synchronous and asynchronous operations
+- **Ongoing Work**:
+  - Integration with Mistral and Anthropic APIs.
+  - Performance optimizations for local model inference.
+  - Expanded test coverage with mocked and real API responses.
 
-2. **Local Model Integration**:
-   - Maintain and extend `llama-cpp` integration
-   - Support various model sizes and quantization levels
-   - Implement proper memory management
-   - Add GPU acceleration support
-   - Create comprehensive performance benchmarks
+- **Future Directions**:
+  - Load balancing across multiple providers.
+  - Automatic fallback for failed requests.
+  - Provider-specific configuration guides.
 
-3. **Infrastructure**:
-   - Maintain Nix flake for reproducible environments
-   - Ensure direnv integration for environment management
-   - Document setup procedures
-   - Add CI/CD pipelines for testing
+### Local Model Integration
+- **Current State**:
+  - `llama-cpp` integration for local model inference.
+  - Support for various model sizes and quantization levels.
 
-4. **Testing**:
-   - Create unit tests for all public interfaces
-   - Implement integration tests for provider interactions
-   - Add performance benchmarks
-   - Test edge cases and error conditions
-   - Maintain test coverage documentation
+- **Ongoing Work**:
+  - GPU acceleration support.
+  - Performance benchmarks for different model configurations.
+  - Memory management optimizations.
 
-5. **Documentation**:
-   - Add docstrings to all public items
-   - Document provider-specific configurations
-   - Provide usage examples
-   - Maintain model download guides
-   - Update README with major features
+- **Future Directions**:
+  - Support for additional local backends (e.g., ONNX, TensorRT).
+  - Model caching and reuse for improved performance.
+
+### Operation Queueing System
+- **Current State**:
+  - Core traits and data structures for queueable operations (`QueueableOperation`, `QueueStrategy`).
+  - Support for operation metadata, priority, and timeout management.
+  - Basic queue implementations (`ResourceLimitedQueue`, `RateLimitedQueue`).
+
+- **Ongoing Work**:
+  - Implementation of `QueryRouter` for routing operations to appropriate queues.
+  - Event handling system for tracking queue events (e.g., enqueued, started, completed).
+  - Integration with metrics collection for monitoring queue performance.
+
+- **Future Directions**:
+  - Advanced queueing strategies (e.g., priority-based, fair scheduling).
+  - Distributed queueing for horizontal scaling.
+  - Dynamic rate limiting based on provider constraints.
+
+### Infrastructure
+- **Current State**:
+  - Reproducible development environments using Nix flake and direnv.
+  - Basic CI/CD pipelines for testing.
+
+- **Ongoing Work**:
+  - Expanded CI/CD pipelines for performance benchmarking and deployment.
+  - Documentation for setup and configuration.
+
+- **Future Directions**:
+  - Containerization for easier deployment.
+  - Integration with cloud-based development environments.
+
+### Testing and Validation
+- **Current State**:
+  - Unit tests for public interfaces.
+  - Integration tests for provider interactions.
+
+- **Ongoing Work**:
+  - Performance benchmarks for embedding generation and local model inference.
+  - Edge case testing for error conditions and rate limits.
+
+- **Future Directions**:
+  - Automated test coverage reporting.
+  - Integration with CI/CD pipelines for continuous validation.
+
+### Documentation
+- **Current State**:
+  - Function-level docstrings for public interfaces.
+  - Basic usage examples in the `examples/` directory.
+
+- **Ongoing Work**:
+  - Provider-specific configuration guides.
+  - Model download and setup instructions.
+  - Expanded usage examples for RAG and conversational AI workflows.
+
+- **Future Directions**:
+  - Comprehensive API documentation.
+  - Tutorials for common use cases (e.g., chatbots, document retrieval).
 
 ## Development Guidelines
 
-1. **Code Organization**:
-   - Group related functionality (providers, utilities, backends)
-   - Maintain clear separation between components
-   - Follow Rust naming conventions and best practices
+### Code Organization
+- Group related functionality (e.g., providers, utilities, backends).
+- Maintain clear separation between components (e.g., embeddings, prompts, memory).
+- Follow Rust naming conventions and best practices.
 
-2. **Configuration**:
-   - Add configurable options to appropriate files
-   - Provide sensible defaults
-   - Document all configuration options
+### Configuration
+- Add configurable options to appropriate files (e.g., `config.toml`).
+- Provide sensible defaults for all configuration options.
+- Document all configuration options in the example file.
 
-3. **Documentation**:
-   - Add function-level docstrings with parameters and returns
-   - Update README with major features
-   - No additional documentation required
+### Documentation
+- Add function-level docstrings with parameters and return values.
+- Update `README.md` with major features and usage examples.
+- Track ongoing tasks and implementation details in [`TODO.md`](file:///home/rikard/git/erh_llm/TODO.md).
+- No additional documentation is required beyond function-level docstrings.
 
-4. **Performance**:
-   - Consider performance implications of new features
-   - Implement proper queueing for resource-intensive operations
-   - Include benchmarking for critical paths
+### Performance
+- Consider performance implications of new features (e.g., streaming, RAG, queueing).
+- Implement proper queueing for resource-intensive operations (e.g., embedding generation, model inference).
+- Include benchmarking for critical paths (e.g., embedding generation, queue performance).
 
-5. **Security**:
-   - Handle sensitive data appropriately
-   - Implement proper error handling
-   - Follow principle of least privilege
+### Security
+- Handle sensitive data appropriately (e.g., API keys, session tokens).
+- Implement proper error handling and input validation.
+- Follow the principle of least privilege for all components.
 
-## Task Prioritization
+## Future Directions
 
-When selecting tasks:
+### Unified Embedding Client
+- Abstract interactions with multiple embedding providers.
+- Enable seamless switching and load balancing across providers.
+- Support for automatic fallback and retry mechanisms.
 
-1. Prioritize core functionality (embedding providers, infrastructure)
-2. Address blocking dependencies first
-3. Improve reliability and maintainability (testing, documentation)
-4. Focus on high-value features (new providers, performance)
-5. Balance between different components (providers, utilities, backends)
+### Advanced Queueing System
+- Priority-based queueing for LLM queries, embeddings, and tool calls.
+- Support for rate limiting, resource constraints, and load balancing.
+- Integration with metrics collection for monitoring and optimization.
+
+### Expanded Provider Support
+- Integration with additional API-based providers (e.g., Mistral, Anthropic).
+- Support for new local backends (e.g., ONNX, TensorRT).
+- Performance benchmarks and optimizations for all providers.
+
+### Enhanced Testing
+- Performance benchmarks for embedding generation and model inference.
+- Edge case testing for error conditions and rate limits.
+- Automated test coverage reporting and CI/CD integration.
+
+### Improved Documentation
+- Comprehensive guides for configuration, usage, and deployment.
+- Tutorials for common use cases (e.g., chatbots, document retrieval).
+- API documentation for all public interfaces.
