@@ -22,6 +22,8 @@ pub mod native;
 #[cfg(feature="embedding")]
 pub mod embedding;
 
+pub mod queue;
+
 pub use composer::{ComposedPrompt, PromptComposer};
 pub use errors::{ErhLlmError, Result};
 #[cfg(all(feature="embedding",feature="native"))]
@@ -36,6 +38,8 @@ pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig};
 pub use provider::NativeConfig;
 #[cfg(feature = "native")]
 pub use native::model::LlamaCppConfig as MyLlamaCppConfig;
+
+pub use queue::*;
 #[cfg(not(feature = "native"))]
 pub use ollama::{OllamaProvider};
 pub use ollama::ModelOptions;

@@ -4,10 +4,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::errors::Result;
+#[cfg(feature = "native")]
 use crate::native::{MyLlamaCppConfig, model_cache::ModelCache};
+#[cfg(feature = "native")]
 use crate::native::chat::{ChatSession, ChatMessage};
 
 use super::types::*;
+#[cfg(feature = "native")]
 use super::native_queue::QueueableOperation;
 
 /// A concrete LLM query operation
@@ -90,3 +93,92 @@ impl QueueableOperation for LlmQueryOperation {
         OperationType::LlmQuery
     }
 }
+
+/// A concrete embedding operation
+pub struct EmbeddingOperation {
+    metadata: OperationMetadata,
+    text: String,
+    model: String,
+}
+
+impl EmbeddingOperation {
+    /// Create a new embedding operation
+    pub fn new(provider: &str, model: &str, text: String) -> Self {
+        Self {
+            metadata: OperationMetadata {
+                request_id: Uuid::new_v4(),
+                created_at: std::time::Instant::now(),
+                enqueued_at: None,
+                started_at: None,
+                timeout: std::time::Duration::from_secs(30),
+                priority: None,
+                provider: provider.to_string(),
+                model: Some(model.to_string()),
+            },
+            text,
+            model: model.to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl QueueableOperation for EmbeddingOperation {
+    async fn execute(&self) -> Result<String> {
+        // Embedding operations should bypass the queue
+        // In a real implementation, this would call the appropriate embedding provider
+        Ok(format!("Embedding for: {}", self.text))
+    }
+
+    fn metadata(&self) -> &OperationMetadata {
+        &self.metadata
+    }
+
+    fn operation_type(&self) -> OperationType {
+        OperationType::Embedding
+    }
+}
+
+/// A concrete tool call operation
+pub struct ToolCallOperation {
+    metadata: OperationMetadata,
+    tool_name: String,
+    parameters: String,
+}
+
+impl ToolCallOperation {
+    /// Create a new tool call operation
+    pub fn new(provider: &str, tool_name: String, parameters: String) -> Self {
+        Self {
+            metadata: OperationMetadata {
+                request_id: Uuid::new_v4(),
+                created_at: std::time::Instant::now(),
+                enqueued_at: None,
+                started_at: None,
+                timeout: std::time::Duration::from_secs(30),
+                priority: None,
+                provider: provider.to_string(),
+                model: None,
+            },
+            tool_name,
+            parameters,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl QueueableOperation for ToolCallOperation {
+    async fn execute(&self) -> Result<String> {
+        // In a real implementation, this would call the appropriate tool
+        Ok(format!("Tool {} called with parameters: {}", self.tool_name, self.parameters))
+    }
+
+    fn metadata(&self) -> &OperationMetadata {
+        &self.metadata
+    }
+
+    fn operation_type(&self) -> OperationType {
+        OperationType::ToolCall
+    }
+}
+
+

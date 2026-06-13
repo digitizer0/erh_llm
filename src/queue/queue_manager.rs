@@ -1,85 +1,103 @@
 //! Queue manager that routes operations to appropriate queues
 
-use std::sync::Arc;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::types::*;
-use super::native_queue::{NativeQueue, QueueableOperation, QueuedRequest};
+#[cfg(feature = "native")]
+use super::native_queue::{NativeQueue, NativeQueueConfig, QueueableOperation};
+use super::query_router::QueryRouter;
+use super::rate_limited_queue::RateLimitedQueue;
+use super::types::{QueueEventHandler, ProviderQueueConfig};
 
 /// Queue manager that handles routing of operations to appropriate queues
 pub struct QueueManager {
-    /// Native queue for LLM operations
-    native_queue: Option<Arc<NativeQueue>>,
+    router: QueryRouter,
+    event_handler: Arc<dyn QueueEventHandler>,
 }
 
 impl QueueManager {
-    /// Create a new queue manager
+    /// Create a new queue manager with configuration
     pub fn new(
-        native_queue: Option<Arc<NativeQueue>>,
+        config: ProviderQueueConfig,
+        event_handler: Arc<dyn QueueEventHandler>,
     ) -> Self {
-        Self {
-            native_queue,
+        // Create queues based on configuration
+        let native_queue = if config.native.enabled {
+            let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
+            let mut queue = NativeQueue::new(
+                NativeQueueConfig {
+                    capacity: config.native.capacity,
+                    model_cache_ttl: std::time::Duration::from_secs(config.native.model_cache_ttl),
+                    default_timeout: std::time::Duration::from_secs(30),
+                },
+                model_cache,
+                event_handler.clone(),
+            );
+            queue.start();
+            Some(Arc::new(queue))
+        } else {
+            None
+        };
+
+        let ollama_queue = if config.ollama.enabled {
+            let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
+            let mut queue = NativeQueue::new(
+                NativeQueueConfig {
+                    capacity: config.ollama.capacity,
+                    model_cache_ttl: std::time::Duration::from_secs(300),
+                    default_timeout: std::time::Duration::from_secs(30),
+                },
+                model_cache,
+                event_handler.clone(),
+            );
+            queue.start();
+            Some(Arc::new(queue))
+        } else {
+            None
+        };
+
+        // Create API queues for external providers
+        let mut api_queues = HashMap::new();
+        if config.external_api.enabled {
+            let api_config = super::rate_limited_queue::RateLimitConfig {
+                requests_per_minute: config.external_api.rate_limit_rpm,
+                burst_size: config.external_api.burst_size,
+                capacity: config.external_api.capacity,
+                default_timeout: std::time::Duration::from_secs(30),
+            };
+
+            let mut queue = RateLimitedQueue::new(api_config, event_handler.clone());
+            queue.start();
+            let q =  Arc::new(queue);
+            api_queues.insert("mistral".to_string(), q.clone());
+            api_queues.insert("anthropic".to_string(), q.clone());
         }
+
+        let router = QueryRouter::new(native_queue, ollama_queue, api_queues);
+
+        Self { router, event_handler }
     }
 
     /// Execute an operation with automatic routing
-    pub async fn execute<O>(&self, operation: O) -> Result<String, crate::errors::ErhLlmError>
+    #[cfg(feature = "native")]
+    pub async fn execute<O>(&self, operation: O) -> crate::errors::Result<String>
     where
         O: QueueableOperation + 'static,
     {
-        // Embeddings bypass queue entirely
-        if operation.operation_type() == OperationType::Embedding {
-            return operation.execute().await;
-        }
-
-        // Route to appropriate queue based on provider
-        match operation.metadata().provider.as_str() {
-            "native" => {
-                if let Some(queue) = &self.native_queue {
-                    self.execute_via_queue(queue, operation).await
-                } else {
-                    // Fallback to direct execution if no queue configured
-                    operation.execute().await
-                }
-            }
-            _ => {
-                // For other providers, execute directly (for now)
-                // TODO: Add queues for other providers
-                operation.execute().await
-            }
-        }
+        self.router.route(operation).await
     }
 
-    /// Execute an operation via a specific queue
-    async fn execute_via_queue(
-        &self,
-        queue: &Arc<NativeQueue>,
-        operation: impl QueueableOperation + 'static,
-    ) -> Result<String, crate::errors::ErhLlmError> {
-        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-
-        let request = QueuedRequest {
-            metadata: operation.metadata().clone(),
-            operation: Box::new(operation),
-            response_tx,
-        };
-
-        // Enqueue the request
-        queue.enqueue(request).await?;
-
-        // Wait for the response
-        response_rx.await
-            .map_err(|_| crate::errors::ErhLlmError::QueueError("Failed to receive response from queue".into()))?
+    /// Fallback execution method when native feature is not available
+    #[cfg(not(feature = "native"))]
+    pub async fn execute<O>(&self, operation: O) -> crate::errors::Result<String>
+    where
+        O: std::future::Future<Output = crate::errors::Result<String>> + 'static,
+    {
+        operation.await
     }
 
-    /// Get statistics for all queues
-    pub async fn stats(&self) -> HashMap<String, QueueStats> {
-        let mut stats_map = HashMap::new();
-
-        if let Some(queue) = &self.native_queue {
-            stats_map.insert("native".to_string(), queue.stats().await);
-        }
-
-        stats_map
+    /// Get the event handler for observability
+    pub fn event_handler(&self) -> &Arc<dyn QueueEventHandler> {
+        &self.event_handler
     }
 }

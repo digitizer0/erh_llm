@@ -3,6 +3,138 @@
 use std::time::Duration;
 use uuid::Uuid;
 
+/// Provider queue configuration
+#[derive(Debug, Clone)]
+pub struct ProviderQueueConfig {
+    /// Native provider configuration
+    pub native: NativeQueueConfig,
+    /// Ollama provider configuration
+    pub ollama: OllamaQueueConfig,
+    /// External API provider configuration
+    pub external_api: ExternalApiQueueConfig,
+    /// Embedding provider configuration
+    pub embedding: EmbeddingQueueConfig,
+}
+
+/// Native queue configuration
+#[derive(Debug, Clone)]
+pub struct NativeQueueConfig {
+    /// Whether the queue is enabled
+    pub enabled: bool,
+    /// Maximum capacity of the queue
+    pub capacity: usize,
+    /// Model cache TTL in seconds
+    pub model_cache_ttl: u64,
+}
+
+impl Default for NativeQueueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capacity: 10,
+            model_cache_ttl: 300,
+        }
+    }
+}
+
+/// Ollama queue configuration
+#[derive(Debug, Clone)]
+pub struct OllamaQueueConfig {
+    /// Whether the queue is enabled
+    pub enabled: bool,
+    /// Maximum capacity of the queue
+    pub capacity: usize,
+    /// Enable priority queueing
+    pub enable_priority: bool,
+}
+
+impl Default for OllamaQueueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capacity: 10,
+            enable_priority: false,
+        }
+    }
+}
+
+/// External API queue configuration
+#[derive(Debug, Clone)]
+pub struct ExternalApiQueueConfig {
+    /// Whether the queue is enabled
+    pub enabled: bool,
+    /// Rate limit in requests per minute
+    pub rate_limit_rpm: u32,
+    /// Burst size for rate limiting
+    pub burst_size: usize,
+    /// Maximum capacity of the queue
+    pub capacity: usize,
+}
+
+impl Default for ExternalApiQueueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rate_limit_rpm: 60,
+            burst_size: 10,
+            capacity: 100,
+        }
+    }
+}
+
+/// Embedding queue configuration
+#[derive(Debug, Clone)]
+pub struct EmbeddingQueueConfig {
+    /// Whether the queue is enabled
+    pub enabled: bool,
+    /// Maximum capacity of the queue
+    pub capacity: usize,
+}
+
+impl Default for EmbeddingQueueConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capacity: 10,
+        }
+    }
+}
+
+impl Default for ProviderQueueConfig {
+    fn default() -> Self {
+        Self {
+            native: NativeQueueConfig::default(),
+            ollama: OllamaQueueConfig::default(),
+            external_api: ExternalApiQueueConfig::default(),
+            embedding: EmbeddingQueueConfig::default(),
+        }
+    }
+}
+
+/// Rate limit configuration for API queues
+#[derive(Debug, Clone)]
+pub struct RateLimitConfig {
+    /// Maximum requests per minute
+    pub requests_per_minute: u32,
+    /// Maximum burst size (tokens available at once)
+    pub burst_size: usize,
+    /// Queue capacity
+    pub capacity: usize,
+    /// Default timeout for queue operations
+    pub default_timeout: Duration,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            requests_per_minute: 60, // 1 request per second
+            burst_size: 10,
+            capacity: 100,
+            default_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
 /// Types of operations that can be queued
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationType {
@@ -116,3 +248,4 @@ impl QueueEventHandler for LoggingEventHandler {
         }
     }
 }
+
