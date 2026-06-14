@@ -110,13 +110,19 @@
 
 ### Documentation
 - **Current State**:
+  - Documentation are not part of regular coding, ONLY funktion level documentation are created during regular coding.
   - Function-level docstrings for public interfaces.
   - Basic usage examples in the `examples/` directory.
+  - Feature specifications in the [`features/`](./features) directory, covering:
+    - Embedding providers (Ollama, `llama-cpp`, Mistral, Anthropic)
+    - Operation queueing system (priority-based queueing, rate limiting)
+    - Memory backends (in-memory, SQLite, MySQL)
 
 - **Ongoing Work**:
   - Provider-specific configuration guides.
   - Model download and setup instructions.
   - Expanded usage examples for RAG and conversational AI workflows.
+  - Feature documentation updates in the [`features/`](./features) directory.
 
 - **Future Directions**:
   - Comprehensive API documentation.
@@ -137,7 +143,7 @@
 ### Documentation
 - Add function-level docstrings with parameters and return values.
 - Update `README.md` with major features and usage examples.
-- Track ongoing tasks and implementation details in [`TODO.md`](file:///home/rikard/git/erh_llm/TODO.md).
+- Maintain feature specifications in the [`features/`](file:///home/rikard/git/erh_llm/features) directory.
 - No additional documentation is required beyond function-level docstrings.
 
 ### Performance

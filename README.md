@@ -13,22 +13,27 @@
 - **Testing Framework**: Comprehensive unit and integration tests for all components.
 
 ### Planned Enhancements
-- **Additional Embedding Providers**: Support for Mistral and Anthropic APIs.
-- **Operation Queueing System**: Priority-based queueing for LLM queries, embeddings, and tool calls with configurable rate limits and resource management.
+Feature specifications are maintained in the [`features/`](./features) directory, covering:
+- **Embedding Providers**: Unified interface for Ollama, `llama-cpp`, Mistral, and Anthropic.
+- **Operation Queueing System**: Priority-based queueing, rate limiting, and resource management.
+- **Memory Backends**: Pluggable storage for chat history (in-memory, SQLite, MySQL).
 - **Enhanced Testing**: Performance benchmarks, edge case testing, and tool-call validation.
-- **Improved Documentation**: Provider-specific configuration guides, usage examples, and model download instructions.
+- **Improved Documentation**: Provider-specific configuration guides and usage examples.
 
 ## Roadmap
 
 ### Short-Term Goals
-- Implement Mistral and Anthropic embedding providers.
-- Develop a unified embedding client for seamless provider switching.
+- Implement feature specifications from the [`features/`](./features) directory:
+  - Mistral and Anthropic embedding providers.
+  - Unified embedding client for seamless provider switching.
 - Add comprehensive testing for all embedding providers.
 - Expand documentation with usage examples and configuration guides.
 
 ### Long-Term Goals
-- Build a priority-based operation queueing system for managing LLM queries, embeddings, and tool calls.
-- Implement rate limiting and resource management for external API providers.
+- Implement feature specifications from the [`features/`](./features) directory:
+  - Priority-based operation queueing system for managing LLM queries, embeddings, and tool calls.
+  - Rate limiting and resource management for external API providers.
+  - Memory backends for scalable chat history storage.
 - Add GPU acceleration support for local model inference.
 - Create a training dataset exporter for generating labeled interaction datasets.
 
