@@ -11,7 +11,7 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 /// A small async TTL cache for keeping loaded `NativeModel` instances alive
 /// (for example to retain GPU memory) for a limited time.
 pub struct ModelCache {
-    inner: Arc<Mutex<HashMap<String, (Arc<NativeModel>, Instant)>>>,
+    pub inner: Arc<Mutex<HashMap<String, (Arc<NativeModel>, Instant)>>>,
 }
 
 impl ModelCache {

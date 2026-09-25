@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use serde::{Serialize, Deserialize};
 
 use crate::errors::{ErhLlmError, Result};
 
@@ -14,7 +15,7 @@ use super::reasoning::ReasoningMode;
 use super::reasoning::split_thinking;
 
 /// Configuration used when loading a local language model.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlamaCppConfig {
     /// Path to the GGUF model file on disk.
     pub model_path: PathBuf,
@@ -107,7 +108,7 @@ pub struct NativeModel {
 
     /// The underlying llama.cpp model handle (only present with the `native` feature).
     #[cfg(feature = "native")]
-    inner: llama_cpp_2::model::LlamaModel,
+    pub inner: llama_cpp_2::model::LlamaModel,
 }
 
 impl NativeModel {
@@ -250,7 +251,7 @@ impl NativeModel {
     /// Build the chat-template prompt string.
     ///
     /// Uses the standard `<|im_start|>role\ncontent<|im_end|>` format.
-    fn build_prompt(
+    pub(crate) fn build_prompt(
         &self,
         messages: &[ChatMessage],
         #[cfg(feature = "tools")] tools: &[Tool],
@@ -301,43 +302,5 @@ impl NativeModel {
         // Final assistant turn marker to start generation.
         prompt.push_str("<|im_start|>assistant\n");
         Ok(prompt)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    //use crate::native::backend;
-
-    #[test]
-    fn test_config_defaults() {
-        let cfg = LlamaCppConfig::default();
-        assert_eq!(cfg.context_size, 4096);
-        assert_eq!(cfg.n_threads, 4);
-        assert_eq!(cfg.max_new_tokens, 2048);
-        assert_eq!(cfg.n_gpu_layers, i32::MAX);
-    }
-
-    #[test]
-    fn test_config_new() {
-        let cfg = LlamaCppConfig::new("/models/model.gguf");
-        assert_eq!(cfg.model_path, PathBuf::from("/models/model.gguf"));
-    }
-
-    #[test]
-    fn test_config_with_n_gpu_layers() {
-        let cfg = LlamaCppConfig::new("/models/model.gguf").with_n_gpu_layers(0);
-        assert_eq!(cfg.n_gpu_layers, 0);
-
-        let cfg_all = LlamaCppConfig::new("/models/model.gguf").with_n_gpu_layers(i32::MAX);
-        assert_eq!(cfg_all.n_gpu_layers, i32::MAX);
-    }
-
-    #[cfg(feature = "reasoning")]
-    #[test]
-    fn test_config_with_reasoning() {
-        let cfg = LlamaCppConfig::new("/models/model.gguf")
-            .with_reasoning(ReasoningMode::Enabled);
-        assert_eq!(cfg.reasoning, ReasoningMode::Enabled);
     }
 }

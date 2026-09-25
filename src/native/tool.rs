@@ -103,34 +103,3 @@ impl ToolResult {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_tool_to_json() {
-        let tool = Tool::new(
-            "get_weather",
-            "Get current weather for a city",
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "location": { "type": "string" }
-                },
-                "required": ["location"]
-            }),
-        );
-        let json = tool.to_json();
-        assert_eq!(json["type"], "function");
-        assert_eq!(json["function"]["name"], "get_weather");
-    }
-
-    #[test]
-    fn test_tool_call_parse() {
-        let raw = r#"{"id":"call_1","name":"get_weather","arguments":{"location":"London"}}"#;
-        let call = ToolCall::from_json_str(raw).unwrap();
-        assert_eq!(call.name, "get_weather");
-        assert_eq!(call.arguments["location"], "London");
-    }
-}

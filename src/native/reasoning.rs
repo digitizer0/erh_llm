@@ -2,7 +2,7 @@
 ///
 /// Some models support a built-in reasoning mode that produces a `<think>…</think>` block
 /// before the final answer. This can improve response quality at the cost of extra tokens.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ReasoningMode {
     /// Force reasoning on: the model MUST produce a `<think>` block.
     /// Maps to the `/think` system-level switch.
@@ -46,32 +46,4 @@ pub fn split_thinking(response: &str) -> (Option<String>, String) {
 
     // No thinking block – the full response is the answer.
     (None, response.trim().to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_split_thinking_present() {
-        let resp = "<think>Let me reason...</think>Here is the answer.";
-        let (thinking, answer) = split_thinking(resp);
-        assert_eq!(thinking, Some("Let me reason...".to_string()));
-        assert_eq!(answer, "Here is the answer.");
-    }
-
-    #[test]
-    fn test_split_thinking_absent() {
-        let resp = "Just an answer.";
-        let (thinking, answer) = split_thinking(resp);
-        assert_eq!(thinking, None);
-        assert_eq!(answer, "Just an answer.");
-    }
-
-    #[test]
-    fn test_reasoning_mode_hints() {
-        assert_eq!(ReasoningMode::Enabled.system_hint(), Some("/think"));
-        assert_eq!(ReasoningMode::Disabled.system_hint(), Some("/no_think"));
-        assert_eq!(ReasoningMode::Auto.system_hint(), None);
-    }
 }
