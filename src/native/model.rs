@@ -109,6 +109,16 @@ pub struct NativeModel {
     /// The underlying llama.cpp model handle (only present with the `native` feature).
     #[cfg(feature = "native")]
     pub inner: llama_cpp_2::model::LlamaModel,
+
+    /// Serializes generation calls on this model.
+    ///
+    /// Each call to `generate_raw` allocates a brand-new KV-cache context sized
+    /// by `config.context_size`, **in addition to** the model weights already
+    /// resident in GPU memory. Without this lock, concurrent requests would each
+    /// allocate their own KV cache simultaneously, stacking VRAM usage on top of
+    /// the (often fully GPU-offloaded) model weights and risking an out-of-memory
+    /// failure that depends on request timing rather than a fixed capacity limit.
+    pub(crate) generation_lock: std::sync::Mutex<()>,
 }
 
 impl NativeModel {
@@ -127,7 +137,7 @@ impl NativeModel {
         let params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers.try_into().unwrap_or(u32::MAX));
         let inner = LlamaModel::load_from_file(backend, &config.model_path, &params)
             .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-        Ok(NativeModel { config, inner })
+        Ok(NativeModel { config, inner, generation_lock: std::sync::Mutex::new(()) })
     }
 
     /// Run a single chat completion round.
@@ -180,6 +190,18 @@ impl NativeModel {
             token::data_array::LlamaTokenDataArray,
         };
         use encoding_rs::UTF_8;
+
+        // Serialize generation: each call below allocates a fresh KV-cache
+        // context sized by `config.context_size`, on top of the model weights
+        // already resident in GPU memory. Running two of these concurrently
+        // would stack two KV caches in VRAM at once, which is a common cause
+        // of intermittent, timing-dependent out-of-memory failures on GPUs
+        // with limited headroom. Recovers from lock poisoning (e.g. a panic
+        // during a previous generation) rather than bricking the model.
+        let _generation_guard = self
+            .generation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // Build the prompt using the chat template.
         let prompt = self.build_prompt(

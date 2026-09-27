@@ -344,6 +344,26 @@ impl Query {
         self
     }
 
+    /// Replace this `Query`'s private [`ModelCache`](crate::native::model_cache::ModelCache)
+    /// with a shared one.
+    ///
+    /// `Query::new` always allocates a brand-new, empty `ModelCache`. If your
+    /// application creates a fresh `Query` per request (as a typical HTTP
+    /// handler does), that per-request cache is always empty, so every
+    /// request reloads the full model from disk into memory (and, for
+    /// GPU-offloaded models, back onto the GPU) from scratch. Worse, two
+    /// overlapping requests can each hold their own fully-loaded copy of the
+    /// model at once, doubling memory/VRAM usage until one is dropped.
+    ///
+    /// Construct a single `Arc<ModelCache>` once at application startup and
+    /// pass it to every `Query` via this method so all requests share the
+    /// same cached, already-loaded model.
+    #[cfg(feature="native")]
+    pub fn with_model_cache(mut self, cache: Arc<crate::native::model_cache::ModelCache>) -> Self {
+        self.model_cache = Some(cache);
+        self
+    }
+
 
     /// Builds a fully formatted prompt from [`QuerySetup`] (constraint, context,
     /// user query, and style) and sends it to the configured LLM backend.
