@@ -684,10 +684,9 @@ impl Query {
             LLM::Native(qwen_config) => {
                 use crate::native::chat::ChatSession;
 
-                // Use ModelCache to load and cache the model
                 let model_cache = self.model_cache.as_ref().expect("ModelCache not initialized");
                 let model_key = qwen_config.model_path.to_string_lossy().into_owned();
-                let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300)); // Default 5 minutes
+                let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300));
                 let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
                 let mut session = ChatSession::with_system(&composed.system);
                 for h in &history {
@@ -695,14 +694,18 @@ impl Query {
                     session.push_assistant(&h.bot_response);
                 }
                 session.push_user(&composed.user);
-                // llama-cpp-2 is synchronous; run on blocking thread and stream the full response.
-                let response = model.chat(
+
+                // Stream tokens incrementally via callback
+                let mut full_response = String::new();
+                let response = model.chat_stream(
                     session.messages(),
+                    &mut |token| {
+                        full_response.push_str(&token);
+                        on_chunk(token);
+                    },
                     #[cfg(feature = "tools")] &[],
-                    #[cfg(not(feature = "tools"))] &[],
                 )?;
-                on_chunk(response.content.clone());
-                response.content
+                response
             }
             _ => {
                 // Fallback: non-streaming execute, emit as a single chunk

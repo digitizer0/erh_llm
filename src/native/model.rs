@@ -178,6 +178,46 @@ impl NativeModel {
         Ok(ChatMessage::assistant(raw))
     }
 
+    /// Stream a single chat completion, invoking `on_token` for each generated token.
+    ///
+    /// Behaves like [`Self::chat`] but yields tokens incrementally so callers
+    /// can forward them over SSE before the full response is ready.
+    ///
+    /// # Arguments
+    /// * `messages` – the full conversation history.
+    /// * `on_token` – callback invoked for every generated token string.
+    /// * `tools`    – available tools (ignored when the `tools` feature is disabled).
+    ///
+    /// # Returns
+    /// The complete response text (concatenation of all tokens).
+    ///
+    /// # Errors
+    /// Returns `Err` if the native back-end is not enabled or if inference fails.
+    pub fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        on_token: &mut dyn FnMut(String),
+        #[cfg(feature = "tools")] tools: &[Tool],
+    ) -> Result<String> {
+        let raw = self.generate_raw_stream(
+            messages,
+            on_token,
+            #[cfg(feature = "tools")]
+            tools,
+        )?;
+
+        #[cfg(feature = "reasoning")]
+        {
+            let (thinking, answer) = split_thinking(&raw);
+            let mut msg = ChatMessage::assistant(answer);
+            msg.reasoning = thinking;
+            Ok(msg.content)
+        }
+
+        #[cfg(not(feature = "reasoning"))]
+        Ok(raw)
+    }
+
     /// Low-level token-by-token generation using the llama.cpp back-end.
     fn generate_raw(
         &self,
@@ -255,6 +295,92 @@ impl NativeModel {
             let token_str = self.inner.token_to_piece(token, &mut utf8_decoder, false, None)
                 .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             generated.push_str(&token_str);
+
+            batch.clear();
+            batch.add(token, n_cur, &[0], true)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            n_cur += 1;
+
+            if n_cur >= self.config.max_new_tokens as i32 + tokens.len() as i32 {
+                break;
+            }
+        }
+
+        Ok(generated)
+    }
+
+    /// Like [`Self::generate_raw`] but invokes `on_token` after each generated
+    /// token so the caller can forward tokens incrementally (e.g. over SSE).
+    fn generate_raw_stream(
+        &self,
+        messages: &[ChatMessage],
+        on_token: &mut dyn FnMut(String),
+        #[cfg(feature = "tools")] tools: &[Tool],
+    ) -> Result<String> {
+        use llama_cpp_2::{
+            context::params::LlamaContextParams,
+            sampling::LlamaSampler,
+            token::data_array::LlamaTokenDataArray,
+        };
+        use encoding_rs::UTF_8;
+
+        let _generation_guard = self
+            .generation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let prompt = self.build_prompt(
+            messages,
+            #[cfg(feature = "tools")]
+            tools,
+        )?;
+
+        let ctx_params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
+            .with_n_threads(self.config.n_threads.try_into().unwrap_or(4))
+            .with_n_batch(2048);
+
+        let backend = get_global_backend()?;
+        let mut ctx = self.inner.new_context(backend, ctx_params)
+            .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+
+        let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)
+            .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tokens.len() + self.config.max_new_tokens as usize, 1);
+
+        for (i, token) in tokens.iter().enumerate() {
+            let is_last = i == tokens.len() - 1;
+            batch.add(*token, i as i32, &[0], is_last)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+        }
+        ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+
+        let mut generated = String::new();
+        let mut n_cur = tokens.len() as i32;
+
+        loop {
+            let candidates = ctx.candidates_ith(batch.n_tokens() - 1);
+            let mut candidates_p = LlamaTokenDataArray::from_iter(candidates, false);
+
+            let mut sampler = LlamaSampler::chain_simple([
+                LlamaSampler::temp(self.config.temperature),
+                LlamaSampler::top_p(self.config.top_p, 1),
+                LlamaSampler::greedy(),
+            ]);
+            candidates_p.apply_sampler(&sampler);
+            let token = candidates_p.sample_token_greedy();
+            sampler.accept(token);
+
+            if token == self.inner.token_eos() {
+                break;
+            }
+
+            let mut utf8_decoder = UTF_8.new_decoder();
+            let token_str = self.inner.token_to_piece(token, &mut utf8_decoder, false, None)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            generated.push_str(&token_str);
+            on_token(token_str.clone());
 
             batch.clear();
             batch.add(token, n_cur, &[0], true)
