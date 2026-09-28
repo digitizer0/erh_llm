@@ -1,4 +1,15 @@
-use crate::native::reasoning::{split_thinking,ReasoningMode};
+use crate::native::reasoning::{split_thinking, ReasoningMode, ThinkStreamFilter};
+
+/// Feeds `tokens` through a [`ThinkStreamFilter`] and returns the emitted chunks.
+fn run_filter(tokens: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut filter = ThinkStreamFilter::new();
+    for t in tokens {
+        filter.push(t, &mut |c| out.push(c));
+    }
+    filter.finish(&mut |c| out.push(c));
+    out
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +102,47 @@ mod tests {
         let mode2 = mode1.clone();
 
         assert_eq!(mode1, mode2);
+    }
+
+    #[test]
+    fn test_stream_filter_splits_think_and_answer() {
+        let out = run_filter(&["<think>", "\nhmm", "\n</think>", "\n\nHello", "!"]);
+        assert_eq!(out, vec!["__THINK__:\\nhmm", "__THINK__:\\n", "Hello", "!"]);
+    }
+
+    #[test]
+    fn test_stream_filter_tags_split_across_tokens() {
+        let out = run_filter(&["<th", "ink>abc</th", "ink>Hi"]);
+        assert_eq!(out, vec!["__THINK__:abc", "Hi"]);
+    }
+
+    #[test]
+    fn test_stream_filter_plain_answer_passthrough() {
+        let out = run_filter(&["Hello", " world"]);
+        assert_eq!(out, vec!["Hello", " world"]);
+    }
+
+    #[test]
+    fn test_stream_filter_false_partial_tag_is_flushed() {
+        // "<" could start a tag, but is followed by text that rules it out.
+        let out = run_filter(&["a <", "b"]);
+        assert_eq!(out.concat(), "a <b");
+        // A dangling partial tag at end of stream is emitted, not lost.
+        let out = run_filter(&["x <thi"]);
+        assert_eq!(out.concat(), "x <thi");
+    }
+
+    #[test]
+    fn test_stream_filter_unclosed_think_stays_reasoning() {
+        let out = run_filter(&["<think>", "still thinking"]);
+        assert!(out.iter().all(|c| c.starts_with("__THINK__:")));
+        assert_eq!(out.concat().replace("__THINK__:", ""), "still thinking");
+    }
+
+    #[test]
+    fn test_stream_filter_multibyte_text() {
+        let out = run_filter(&["<think>åä", "ö</think>åäö ☃"]);
+        assert_eq!(out, vec!["__THINK__:åä", "__THINK__:ö", "åäö ☃"]);
     }
 
     #[test]

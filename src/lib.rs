@@ -695,16 +695,16 @@ impl Query {
                 }
                 session.push_user(&composed.user);
 
-                // Stream tokens incrementally via callback
-                let mut full_response = String::new();
+                // Stream tokens incrementally via callback. The filter routes
+                // `<think>` content to `__THINK__:`-prefixed chunks so clients get
+                // the same split the Ollama path produces.
+                let mut filter = crate::native::reasoning::ThinkStreamFilter::new();
                 let response = model.chat_stream(
                     session.messages(),
-                    &mut |token| {
-                        full_response.push_str(&token);
-                        on_chunk(token);
-                    },
+                    &mut |token| filter.push(&token, &mut *on_chunk),
                     #[cfg(feature = "tools")] &[],
                 )?;
+                filter.finish(&mut *on_chunk);
                 response
             }
             _ => {
