@@ -42,6 +42,7 @@ impl ModelOptions {
 
 // ── Ollama API wire types ─────────────────────────────────────────────────────
 
+#[allow(dead_code)]
 #[derive(Serialize)]
 struct ChatRequest {
     model: String,
@@ -65,6 +66,7 @@ struct Message {
     tool_calls: Option<Vec<ToolCall>>,
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct ChatResponse {
     message: Message,
@@ -79,6 +81,7 @@ struct StreamChunk {
 }
 
 #[cfg(feature = "tools")]
+#[allow(dead_code)]
 #[derive(Serialize, Clone)]
 struct ToolDef {
     #[serde(rename = "type")]
@@ -87,6 +90,7 @@ struct ToolDef {
 }
 
 #[cfg(feature = "tools")]
+#[allow(dead_code)]
 #[derive(Serialize, Clone)]
 struct ToolFunction {
     name: String,
@@ -167,6 +171,7 @@ pub async fn ollama_embed(
 }
 
 /// Sends a user message to Ollama's `/api/chat` endpoint with optional history and tools.
+#[allow(dead_code)]
 pub async fn ollama_chat(
     host: &str,
     port: u16,
@@ -192,6 +197,7 @@ pub async fn ollama_chat(
 
 /// Sends a system + user message to Ollama's `/api/chat` endpoint.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub async fn ollama_chat_with_system(
     host: &str,
     port: u16,
@@ -221,6 +227,7 @@ pub async fn ollama_chat_with_system(
 /// and calls `on_chunk` for every text delta received via NDJSON lines.
 /// Returns the full concatenated response.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub async fn ollama_stream_chat_with_system(
     host: &str,
     port: u16,
@@ -355,6 +362,7 @@ pub async fn ollama_stream_chat_with_system(
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+#[allow(dead_code)]
 fn build_options(base: ModelOptions, model: &ModelConfig) -> ModelOptions {
     let num_ctx = base.num_ctx.or_else(|| model.context_size.map(|c| c as u64));
     ModelOptions {
@@ -367,8 +375,10 @@ fn build_options(base: ModelOptions, model: &ModelConfig) -> ModelOptions {
 }
 
 /// Keep only the most recent N conversation turns to bound context size.
+#[allow(dead_code)]
 const MAX_HISTORY_TURNS: usize = 5;
 
+#[allow(dead_code)]
 fn build_messages(history: Vec<ErhChatMessage>) -> Vec<Message> {
     // Take only the most recent turns to avoid unbounded context growth.
     let history = if history.len() > MAX_HISTORY_TURNS {
@@ -387,6 +397,7 @@ fn build_messages(history: Vec<ErhChatMessage>) -> Vec<Message> {
 }
 
 #[cfg(feature = "tools")]
+#[allow(dead_code)]
 fn build_tool_defs(components: &ComponentRegistry) -> Vec<ToolDef> {
     components
         .get_tool_definitions()
@@ -410,6 +421,7 @@ fn build_tool_defs(components: &ComponentRegistry) -> Vec<ToolDef> {
 
 /// Remove `<think>…</think>` blocks (chain-of-thought) from a model response.
 /// Used for reasoning models like qwen3 and deepseek-r1 that emit scratchpads.
+#[allow(dead_code)]
 fn strip_think_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -430,6 +442,7 @@ fn strip_think_tags(s: &str) -> String {
 }
 
 #[cfg_attr(not(feature = "tools"), allow(unused_mut))]
+#[allow(dead_code)]
 async fn run_chat_loop(
     host: &str,
     port: u16,
@@ -503,6 +516,7 @@ async fn run_chat_loop(
 // ── LlmProvider implementation ────────────────────────────────────────────────
 
 /// Ollama provider that calls the Ollama REST API directly.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OllamaProvider {
     host: String,
@@ -510,10 +524,12 @@ pub struct OllamaProvider {
 }
 
 impl OllamaProvider {
+    #[allow(dead_code)]
     pub fn new(config: OllamaConfig) -> Self {
         Self { host: config.host, port: config.port }
     }
 
+    #[allow(dead_code)]
     pub fn with_host_port(host: String, port: u16) -> Self {
         Self { host, port }
     }

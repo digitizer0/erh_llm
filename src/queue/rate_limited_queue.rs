@@ -212,8 +212,8 @@ impl RateLimitedQueue {
                     _ = async {
                         let mut queue = priority_queue.lock().await;
                         if let Some(request) = queue.pop() {
-                            let request_id = request.metadata.request_id;
-                            let provider = request.metadata.provider.clone();
+                        let request_id = request.metadata.request_id;
+                        let _provider = request.metadata.provider.clone();
 
                             // Update stats - request is now in flight
                             {

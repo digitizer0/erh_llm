@@ -43,6 +43,23 @@ pub struct LlamaCppConfig {
     /// used automatically when a compatible GPU and backend are present.
     pub n_gpu_layers: i32,
 
+    /// Batch size for token processing.
+    ///
+    /// Larger batch sizes allow processing more tokens in parallel but consume more memory.
+    /// Defaults to 4096 which works well for most models.
+    pub n_batch: u32,
+
+    /// Whether the KV cache (K/Q/V tensors) is kept on the GPU alongside
+    /// offloaded layers.
+    ///
+    /// Defaults to `true`, matching llama.cpp's own default: the KV cache
+    /// lives in VRAM, which is fastest since it avoids a PCIe round-trip on
+    /// every decode step. Set to `false` to keep the KV cache in system RAM
+    /// instead, freeing VRAM (useful for a larger `context_size` on GPUs with
+    /// limited memory) at the cost of slower generation as context grows.
+    /// Has no effect when `n_gpu_layers` is `0` (nothing is offloaded anyway).
+    pub offload_kqv: bool,
+
     /// Reasoning mode applied to all chat calls from this model.
     #[cfg(feature = "reasoning")]
     pub reasoning: ReasoningMode,
@@ -58,6 +75,8 @@ impl Default for LlamaCppConfig {
             top_p: 0.9,
             max_new_tokens: 2048,
             n_gpu_layers: i32::MAX,
+            n_batch: 4096,
+            offload_kqv: true,
             #[cfg(feature = "reasoning")]
             reasoning: ReasoningMode::default(),
         }
@@ -86,6 +105,21 @@ impl LlamaCppConfig {
     /// utilization. Pass `0` to run entirely on CPU.
     pub fn with_n_gpu_layers(mut self, n: i32) -> Self {
         self.n_gpu_layers = n;
+        self
+    }
+
+    /// Set the batch size for token processing.
+    ///
+    /// Larger batch sizes allow processing more tokens in parallel but consume more memory.
+    pub fn with_n_batch(mut self, n: u32) -> Self {
+        self.n_batch = n;
+        self
+    }
+
+    /// Set whether the KV cache is kept on the GPU (`true`, default) or moved
+    /// to system RAM (`false`) to free VRAM at the cost of decode speed.
+    pub fn with_offload_kqv(mut self, enabled: bool) -> Self {
+        self.offload_kqv = enabled;
         self
     }
 }
@@ -253,7 +287,8 @@ impl NativeModel {
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
             .with_n_threads(self.config.n_threads.try_into().unwrap_or(4))
-            .with_n_batch(2048);
+            .with_n_batch(self.config.n_batch)
+            .with_offload_kqv(self.config.offload_kqv);
 
         let backend = get_global_backend()?;
         let mut ctx = self.inner.new_context(backend, ctx_params)
@@ -261,14 +296,41 @@ impl NativeModel {
 
         let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)
             .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tokens.len() + self.config.max_new_tokens as usize, 1);
 
-        for (i, token) in tokens.iter().enumerate() {
-            let is_last = i == tokens.len() - 1;
-            batch.add(*token, i as i32, &[0], is_last)
-                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+        // The KV cache is a fixed allocation sized by `context_size` at context
+        // creation time above; it is independent of free GPU/CPU memory. If the
+        // prompt (plus room for generation) doesn't fit, llama.cpp fails deep
+        // inside `decode()` with an opaque "NoKvCacheSlot" error. Check up front
+        // and fail with a message that tells the caller what to do about it.
+        let needed = tokens.len() as u64 + self.config.max_new_tokens as u64;
+        if needed > self.config.context_size as u64 {
+            return Err(ErhLlmError::NativeError(format!(
+                "Prompt requires {} tokens (plus {} reserved for generation) but context_size is only {}. \
+                 Increase `context_size` in the model config or shorten the input.",
+                tokens.len(), self.config.max_new_tokens, self.config.context_size
+            )));
         }
-        ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+
+        // llama.cpp asserts n_tokens_all <= cparams.n_batch inside a single
+        // decode() call -- it's a hard per-call limit, not just a perf knob.
+        // A prompt longer than n_batch must be fed across multiple decode()
+        // calls, filling the KV cache incrementally. Only the very last token
+        // overall needs logits computed (`is_last`), since sampling only reads
+        // from the final position once the whole prompt is in the cache.
+        let n_batch = self.config.n_batch.max(1) as usize;
+        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(n_batch, 1);
+        let total = tokens.len();
+        let mut pos: i32 = 0;
+        for chunk in tokens.chunks(n_batch) {
+            batch.clear();
+            for (i, token) in chunk.iter().enumerate() {
+                let is_last = pos as usize + i == total - 1;
+                batch.add(*token, pos + i as i32, &[0], is_last)
+                    .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            }
+            ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            pos += chunk.len() as i32;
+        }
 
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;
@@ -339,7 +401,8 @@ impl NativeModel {
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
             .with_n_threads(self.config.n_threads.try_into().unwrap_or(4))
-            .with_n_batch(2048);
+            .with_n_batch(self.config.n_batch)
+            .with_offload_kqv(self.config.offload_kqv);
 
         let backend = get_global_backend()?;
         let mut ctx = self.inner.new_context(backend, ctx_params)
@@ -347,14 +410,37 @@ impl NativeModel {
 
         let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)
             .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tokens.len() + self.config.max_new_tokens as usize, 1);
 
-        for (i, token) in tokens.iter().enumerate() {
-            let is_last = i == tokens.len() - 1;
-            batch.add(*token, i as i32, &[0], is_last)
-                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+        // See the identical check in `generate_raw`: the KV cache is fixed at
+        // `context_size` tokens regardless of free GPU/CPU memory, so an
+        // oversized prompt must fail here with a clear message rather than
+        // deep inside `decode()` as an opaque "NoKvCacheSlot" error.
+        let needed = tokens.len() as u64 + self.config.max_new_tokens as u64;
+        if needed > self.config.context_size as u64 {
+            return Err(ErhLlmError::NativeError(format!(
+                "Prompt requires {} tokens (plus {} reserved for generation) but context_size is only {}. \
+                 Increase `context_size` in the model config or shorten the input.",
+                tokens.len(), self.config.max_new_tokens, self.config.context_size
+            )));
         }
-        ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+
+        // See the identical rationale in `generate_raw`: llama.cpp requires
+        // n_tokens_all <= cparams.n_batch per decode() call, so long prompts
+        // must be fed in chunks rather than in one call.
+        let n_batch = self.config.n_batch.max(1) as usize;
+        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(n_batch, 1);
+        let total = tokens.len();
+        let mut pos: i32 = 0;
+        for chunk in tokens.chunks(n_batch) {
+            batch.clear();
+            for (i, token) in chunk.iter().enumerate() {
+                let is_last = pos as usize + i == total - 1;
+                batch.add(*token, pos + i as i32, &[0], is_last)
+                    .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            }
+            ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            pos += chunk.len() as i32;
+        }
 
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;

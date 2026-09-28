@@ -98,6 +98,7 @@ impl QueueableOperation for LlmQueryOperation {
 pub struct EmbeddingOperation {
     metadata: OperationMetadata,
     text: String,
+    #[allow(dead_code)]
     model: String,
 }
 
