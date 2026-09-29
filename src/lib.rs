@@ -541,10 +541,12 @@ impl Query {
                     session.push_assistant(&h.bot_response);
                 }
                 session.push_user(&user_query);
-                let response = model.chat(
+                // The cached model is shared across requests, so apply this query's
+                // own reasoning mode rather than the one it was first loaded with.
+                let response = model.chat_with_reasoning(
                     session.messages(),
                     #[cfg(feature = "tools")] &[],
-                    #[cfg(not(feature = "tools"))] &[],
+                    &qwen_config.reasoning,
                 )?;
                 response.content
             }
@@ -620,10 +622,10 @@ impl Query {
                     session.push_assistant(&h.bot_response);
                 }
                 session.push_user(&text);
-                let response = model.chat(
+                let response = model.chat_with_reasoning(
                     session.messages(),
                     #[cfg(feature = "tools")] &[],
-                    #[cfg(not(feature = "tools"))] &[],
+                    &qwen_config.reasoning,
                 )?;
                 response.content
             }
@@ -699,11 +701,24 @@ impl Query {
                 // `<think>` content to `__THINK__:`-prefixed chunks so clients get
                 // the same split the Ollama path produces.
                 let mut filter = crate::native::reasoning::ThinkStreamFilter::new();
-                let response = model.chat_stream(
+                // `chat_stream` is a synchronous llama.cpp loop. Run it via
+                // `block_in_place` on a multi-thread runtime so the worker's other
+                // tasks (e.g. flushing `on_chunk` output to the client) keep running
+                // instead of being starved until generation finishes.
+                let multi_thread = tokio::runtime::Handle::try_current()
+                    .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+                    .unwrap_or(false);
+                let mut run = || model.chat_stream_with_reasoning(
                     session.messages(),
                     &mut |token| filter.push(&token, &mut *on_chunk),
                     #[cfg(feature = "tools")] &[],
-                )?;
+                    &qwen_config.reasoning,
+                );
+                let response = if multi_thread {
+                    tokio::task::block_in_place(run)?
+                } else {
+                    run()?
+                };
                 filter.finish(&mut *on_chunk);
                 response
             }
@@ -795,6 +810,7 @@ macro_rules! demoji {
 }
 
 #[cfg(all(test, feature = "native"))]
+#[allow(hidden_glob_reexports)]
 mod tests {
     use super::*;
     use std::time::Duration;

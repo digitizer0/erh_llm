@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 log = "0.4"
-regex = "1.12"
+regex = "1.13"
 futures = "0.3"
 thiserror = "2.0"
 async-trait = "0.1"
@@ -16,34 +16,34 @@ serde_json = "1.0"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 
 #SQLite
-rusqlite = { version = "0.39", optional = true }
-uuid = { version = "1.23", features = ["v4"] }
+rusqlite = { version = "0.40", optional = true }
+uuid = { version = "1.26", features = ["v4"] }
 r2d2 = { version = "0.8", optional = true }
-r2d2_sqlite = { version = "0.34", optional = true }
+r2d2_sqlite = { version = "0.35", optional = true }
 
 #MySQL
 mysql = { version = "28.0", optional = true }
 
 #MSSQL
-tokio = { version = "1.52", features = ["rt", "net", "rt-multi-thread", "full", "test-util"] }
-tiberius = { version = "0.12", optional = true }
+tokio = { version = "1", features = ["rt", "net", "rt-multi-thread", "full", "test-util"] }
+tiberius = { version = "0.13", optional = true }
 tokio-util = { version = "0.7", features = ["compat", "io"] }
 
 #Tools
 schemars = { version = "1.2", optional = true }
 
 # Native LLM support
-llama-cpp-2 = { version = "=0.1.146", optional = true }
-llama-cpp-sys-2 = { version = "=0.1.146", optional = true }
+llama-cpp-2 = { version = "0.1", optional = true }
+llama-cpp-sys-2 = { version = "0.1", optional = true }
 huggingface-hub = { git = "https://github.com/huggingface/huggingface_hub_rust.git", optional = true }
-encoding_rs = "0.8.35"
+encoding_rs = "0.8"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_tokio"] }
 serde = { version = "1.0", features = ["derive"] }
 mockito = "1.7"
 tempfile = "3.27.0"
-tokio = { version = "1.52", features = ["rt", "rt-multi-thread"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 
 [[bench]]
 name = "llama_cpp_benchmark"

@@ -194,10 +194,54 @@ impl NativeModel {
         #[cfg(feature = "tools")] tools: &[Tool],
         #[cfg(not(feature = "tools"))] _tools: &[()],
     ) -> Result<ChatMessage> {
+        self.chat_with_hint(
+            messages,
+            #[cfg(feature = "tools")]
+            tools,
+            self.default_reasoning_hint(),
+        )
+    }
+
+    /// Like [`Self::chat`], but applies `reasoning` for this call only instead of
+    /// the mode the model was loaded with.
+    ///
+    /// Loaded models are cached and shared between requests, so the reasoning
+    /// mode must be supplied per call rather than read from the cached config.
+    ///
+    /// # Arguments
+    /// * `messages`  – the full conversation history.
+    /// * `tools`     – available tools (ignored when the `tools` feature is disabled).
+    /// * `reasoning` – reasoning mode to request for this call.
+    ///
+    /// # Errors
+    /// Returns `Err` if inference fails.
+    #[cfg(feature = "reasoning")]
+    pub fn chat_with_reasoning(
+        &self,
+        messages: &[ChatMessage],
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning: &ReasoningMode,
+    ) -> Result<ChatMessage> {
+        self.chat_with_hint(
+            messages,
+            #[cfg(feature = "tools")]
+            tools,
+            reasoning.system_hint(),
+        )
+    }
+
+    /// Shared implementation of [`Self::chat`] with an explicit reasoning hint.
+    fn chat_with_hint(
+        &self,
+        messages: &[ChatMessage],
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
+    ) -> Result<ChatMessage> {
         let raw = self.generate_raw(
             messages,
             #[cfg(feature = "tools")]
             tools,
+            reasoning_hint,
         )?;
 
         #[cfg(feature = "reasoning")]
@@ -210,6 +254,18 @@ impl NativeModel {
 
         #[cfg(not(feature = "reasoning"))]
         Ok(ChatMessage::assistant(raw))
+    }
+
+    /// The system-prompt reasoning hint for the mode this model was loaded with.
+    fn default_reasoning_hint(&self) -> Option<&'static str> {
+        #[cfg(feature = "reasoning")]
+        {
+            self.config.reasoning.system_hint()
+        }
+        #[cfg(not(feature = "reasoning"))]
+        {
+            None
+        }
     }
 
     /// Stream a single chat completion, invoking `on_token` for each generated token.
@@ -233,11 +289,57 @@ impl NativeModel {
         on_token: &mut dyn FnMut(String),
         #[cfg(feature = "tools")] tools: &[Tool],
     ) -> Result<String> {
+        self.chat_stream_with_hint(
+            messages,
+            on_token,
+            #[cfg(feature = "tools")]
+            tools,
+            self.default_reasoning_hint(),
+        )
+    }
+
+    /// Like [`Self::chat_stream`], but applies `reasoning` for this call only
+    /// instead of the mode the model was loaded with.
+    ///
+    /// # Arguments
+    /// * `messages`  – the full conversation history.
+    /// * `on_token`  – callback invoked for every generated token string.
+    /// * `tools`     – available tools (ignored when the `tools` feature is disabled).
+    /// * `reasoning` – reasoning mode to request for this call.
+    ///
+    /// # Errors
+    /// Returns `Err` if inference fails.
+    #[cfg(feature = "reasoning")]
+    pub fn chat_stream_with_reasoning(
+        &self,
+        messages: &[ChatMessage],
+        on_token: &mut dyn FnMut(String),
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning: &ReasoningMode,
+    ) -> Result<String> {
+        self.chat_stream_with_hint(
+            messages,
+            on_token,
+            #[cfg(feature = "tools")]
+            tools,
+            reasoning.system_hint(),
+        )
+    }
+
+    /// Shared implementation of [`Self::chat_stream`] with an explicit reasoning hint.
+    fn chat_stream_with_hint(
+        &self,
+        messages: &[ChatMessage],
+        on_token: &mut dyn FnMut(String),
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
+    ) -> Result<String> {
         let raw = self.generate_raw_stream(
             messages,
             on_token,
             #[cfg(feature = "tools")]
             tools,
+            reasoning_hint,
         )?;
 
         #[cfg(feature = "reasoning")]
@@ -257,6 +359,7 @@ impl NativeModel {
         &self,
         messages: &[ChatMessage],
         #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
     ) -> Result<String> {
         use llama_cpp_2::{
             context::params::LlamaContextParams,
@@ -278,10 +381,11 @@ impl NativeModel {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // Build the prompt using the chat template.
-        let prompt = self.build_prompt(
+        let prompt = self.build_prompt_with_hint(
             messages,
             #[cfg(feature = "tools")]
             tools,
+            reasoning_hint,
         )?;
 
         let ctx_params = LlamaContextParams::default()
@@ -379,6 +483,7 @@ impl NativeModel {
         messages: &[ChatMessage],
         on_token: &mut dyn FnMut(String),
         #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
     ) -> Result<String> {
         use llama_cpp_2::{
             context::params::LlamaContextParams,
@@ -392,10 +497,11 @@ impl NativeModel {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let prompt = self.build_prompt(
+        let prompt = self.build_prompt_with_hint(
             messages,
             #[cfg(feature = "tools")]
             tools,
+            reasoning_hint,
         )?;
 
         let ctx_params = LlamaContextParams::default()
@@ -490,11 +596,28 @@ impl NativeModel {
         messages: &[ChatMessage],
         #[cfg(feature = "tools")] tools: &[Tool],
     ) -> Result<String> {
-        let mut prompt = String::new();
+        self.build_prompt_with_hint(
+            messages,
+            #[cfg(feature = "tools")]
+            tools,
+            self.default_reasoning_hint(),
+        )
+    }
 
-        // Inject a system message that activates the correct reasoning mode.
-        #[cfg(feature = "reasoning")]
-        let reasoning_hint = self.config.reasoning.system_hint();
+    /// Like [`Self::build_prompt`], but appends `reasoning_hint` (e.g. `/think` or
+    /// `/no_think`) to the system message instead of the model's configured one.
+    ///
+    /// # Arguments
+    /// * `messages`       – the conversation to render.
+    /// * `tools`          – tool definitions to expose (ignored without the `tools` feature).
+    /// * `reasoning_hint` – system-prompt snippet selecting the reasoning mode, if any.
+    pub(crate) fn build_prompt_with_hint(
+        &self,
+        messages: &[ChatMessage],
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
+    ) -> Result<String> {
+        let mut prompt = String::new();
 
         // Serialize available tools as a JSON block in the system message.
         #[cfg(feature = "tools")]
@@ -521,7 +644,6 @@ impl NativeModel {
                 #[cfg(feature = "tools")]
                 { content.push_str(&tools_block); }
 
-                #[cfg(feature = "reasoning")]
                 if let Some(hint) = reasoning_hint {
                     content.push('\n');
                     content.push_str(hint);
