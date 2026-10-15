@@ -9,6 +9,41 @@ use super::backend::get_global_backend;
 use super::tool::Tool;
 use super::chat::ChatMessage;
 use super::chat::ChatRole;
+
+/// System hint produced by `ReasoningMode::Disabled`.
+const NO_THINK_HINT: &str = "/no_think";
+/// An already-closed, empty reasoning block; placed after the assistant marker it makes
+/// Qwen3.5-style models skip the thinking step.
+const EMPTY_THINK_BLOCK: &str = "<think>\n\n</think>\n\n";
+
+/// Text that must follow the assistant marker to start generation in the requested mode.
+///
+/// # Arguments
+/// * `reasoning_hint` – the system hint selected by the reasoning mode, if any.
+///
+/// # Returns
+/// An empty think block when reasoning is explicitly disabled (`/no_think`), otherwise
+/// an empty string so `Auto` and `Enabled` behave exactly as before.
+fn generation_prefix(reasoning_hint: Option<&str>) -> &'static str {
+    if reasoning_hint == Some(NO_THINK_HINT) {
+        EMPTY_THINK_BLOCK
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod generation_prefix_tests {
+    use super::*;
+
+    /// Disabling reasoning pre-fills an empty think block; other modes add nothing.
+    #[test]
+    fn only_disabled_reasoning_prefills_empty_think_block() {
+        assert_eq!(generation_prefix(Some("/no_think")), "<think>\n\n</think>\n\n");
+        assert_eq!(generation_prefix(Some("/think")), "");
+        assert_eq!(generation_prefix(None), "");
+    }
+}
 #[cfg(feature = "reasoning")]
 use super::reasoning::ReasoningMode;
 #[cfg(feature = "reasoning")]
@@ -657,6 +692,12 @@ impl NativeModel {
 
         // Final assistant turn marker to start generation.
         prompt.push_str("<|im_start|>assistant\n");
+
+        // Qwen3.5 ignores the Qwen3-era `/no_think` system hint and keeps reasoning (hundreds
+        // of hidden tokens even for a one-line answer). Its chat template disables thinking by
+        // opening the assistant turn with an already-closed, empty think block, so do the same
+        // when reasoning is explicitly disabled (`ReasoningMode::Disabled` -> "/no_think").
+        prompt.push_str(generation_prefix(reasoning_hint));
         Ok(prompt)
     }
 }

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::ffi::CString;
 use std::path::PathBuf;
 use async_trait::async_trait;
+use log::warn;
 use llama_cpp_2::{
     context::params::LlamaContextParams,
     model::LlamaModel,
@@ -208,13 +209,29 @@ impl EmbeddingProvider for LlamaCppEmbeddingProvider {
         let mut context_params = LlamaContextParams::default();
         context_params = context_params.with_n_ctx(Some(std::num::NonZeroU32::new(self.config.n_ctx as u32).unwrap()));
         context_params = context_params.with_embeddings(self.config.embedding);
+        // Non-causal (BERT-style) embedding models must process the whole sequence in a
+        // single physical micro-batch. llama.cpp defaults n_ubatch to 512, and an input
+        // larger than that aborts the entire process (GGML_ASSERT), so size both batches
+        // to the context window.
+        context_params = context_params
+            .with_n_batch(self.config.n_ctx as u32)
+            .with_n_ubatch(self.config.n_ctx as u32);
 
         let backend = get_global_backend()
             .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get global backend: {}", e)))?;
         let mut context = self.model.new_context(backend, context_params)
             .map_err(|e| EmbeddingError::LlamaContextLoadError(e.to_string()))?;
 
-        let tokens = self.tokenize(input)?;
+        let mut tokens = self.tokenize(input)?;
+        if tokens.len() > self.config.n_ctx {
+            // Truncate rather than fail, matching Ollama's default `truncate=true` behaviour.
+            warn!(
+                "Embedding input is {} tokens, truncating to the {}-token context window",
+                tokens.len(),
+                self.config.n_ctx
+            );
+            tokens.truncate(self.config.n_ctx);
+        }
         let n_tokens = tokens.len();
 
         // Create a batch for evaluation
