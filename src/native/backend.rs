@@ -46,6 +46,13 @@ pub fn get_global_backend() -> Result<&'static llama_cpp_2::llama_backend::Llama
     // Actually initialize
     let backend = llama_cpp_2::llama_backend::LlamaBackend::init()
         .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+
+    // Route llama.cpp log lines into the `log` crate so standard level filtering
+    // applies (llama.cpp's default prints everything, including DEBUG, to stderr).
+    // Failure is non-fatal: the default stderr logging then stays in place.
+    if let Err(e) = route_native_logs() {
+        log::warn!("failed to route llama.cpp logs into the log crate: {e}");
+    }
     
     // Store in the OnceLock (this should always succeed since we hold the lock)
     GLOBAL_BACKEND.set(backend)
@@ -54,12 +61,110 @@ pub fn get_global_backend() -> Result<&'static llama_cpp_2::llama_backend::Llama
     Ok(GLOBAL_BACKEND.get().unwrap())
 }
 
-/// Check if the global backend has been initialized.
+/// Check if the global llama.cpp backend has been initialized.
 ///
 /// # Returns
 /// `true` if the backend has been initialized, `false` otherwise.
 pub fn is_backend_initialized() -> bool {
     GLOBAL_BACKEND.get().is_some()
+}
+
+/// State shared with the llama.cpp log callback (called from C).
+struct LogRouterState {
+    /// Level of the last non-CONT line; CONT fragments are emitted at this level.
+    last_level: Option<llama_cpp_sys_2::ggml_log_level>,
+}
+
+static LOG_ROUTER: Mutex<Option<LogRouterState>> = Mutex::new(None);
+
+/// Maps a llama.cpp log line to the `log` crate.
+///
+/// llama.cpp's default callback prints everything (including DEBUG) straight to
+/// stderr, bypassing Rust logging; per-context traces like
+/// `set_abort_callback: call` then spam every embedding call. Routing through the
+/// `log` crate (target `llama_cpp`) makes standard level filtering apply: DEBUG
+/// lines vanish at the default INFO level, INFO model-load banners stay visible.
+///
+/// `GGML_LOG_LEVEL_CONT` fragments continue the previous line and are emitted
+/// at that line's level.
+unsafe extern "C" fn routed_log_callback(
+    level: llama_cpp_sys_2::ggml_log_level,
+    text: *const std::os::raw::c_char,
+    _user_data: *mut std::os::raw::c_void,
+) {
+    let text = text_str(text);
+
+    let emit_at = if level == llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
+        LOG_ROUTER
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|s| s.last_level))
+    } else {
+        Some(level)
+    };
+
+    if let Some(at) = emit_at {
+        match at {
+            llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR => log::error!(target: "llama_cpp", "{}", text),
+            llama_cpp_sys_2::GGML_LOG_LEVEL_WARN => log::warn!(target: "llama_cpp", "{}", text),
+            llama_cpp_sys_2::GGML_LOG_LEVEL_INFO => log::info!(target: "llama_cpp", "{}", text),
+            // NONE has no log-crate equivalent; treat DEBUG and anything else as debug.
+            _ => log::debug!(target: "llama_cpp", "{}", text),
+        };
+    }
+
+    if level != llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
+        if let Ok(mut guard) = LOG_ROUTER.lock() {
+            if let Some(state) = guard.as_mut() {
+                state.last_level = Some(level);
+            }
+        }
+    }
+}
+
+/// Extracts the log text from the C string pointer, or a fallback.
+///
+/// # Arguments
+/// * `text` - Pointer to the C-string log line from llama.cpp.
+///
+/// # Returns
+/// The log line as a Rust `String`, or `"<invalid log text>"` if the pointer is null.
+unsafe fn text_str(text: *const std::os::raw::c_char) -> String {
+    if text.is_null() {
+        return "<invalid log text>".to_string();
+    }
+    std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()
+}
+
+/// Routes llama.cpp log output into the `log` crate (target `llama_cpp`) so that
+/// standard level filtering applies: llama.cpp DEBUG chatter (e.g. per-context
+/// `set_abort_callback: call`) is silenced at the default INFO level, while
+/// INFO model-load banners, warnings and errors stay visible. Without this,
+/// llama.cpp prints everything to stderr regardless of the Rust logger.
+///
+/// Called automatically after backend initialization; safe to call again to
+/// re-install the router after something else replaced the callback.
+///
+/// # Returns
+/// `Ok(())` on success, or `ErhLlmError::NativeError` if the router state mutex
+/// is poisoned.
+pub fn route_native_logs() -> Result<(), ErhLlmError> {
+    let mut guard = LOG_ROUTER
+        .lock()
+        .map_err(|e| ErhLlmError::NativeError(format!("log router mutex poisoned: {e}")))?;
+    *guard = Some(LogRouterState { last_level: None });
+
+    unsafe {
+        llama_cpp_sys_2::llama_log_set(
+            Some(routed_log_callback),
+            std::ptr::null_mut(),
+        );
+        llama_cpp_sys_2::ggml_log_set(
+            Some(routed_log_callback),
+            std::ptr::null_mut(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
