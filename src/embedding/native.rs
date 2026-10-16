@@ -198,24 +198,50 @@ impl LlamaCppEmbeddingProvider {
     }
 }
 
+/// Builds context params for a single embedding pass.
+///
+/// Non-causal (BERT-style) embedding models must process the whole sequence in
+/// one physical micro-batch. llama.cpp defaults `n_ubatch` to 512 and an input
+/// larger than that aborts the entire process (`GGML_ASSERT`), so both batch
+/// sizes are set to the full context window.
+///
+/// # Arguments
+/// * `n_ctx` - Context window size in tokens; must be > 0.
+/// * `embeddings` - Whether the context should expose embeddings.
+///
+/// # Returns
+/// `LlamaContextParams` with `n_batch` and `n_ubatch` both equal to `n_ctx`.
+fn embedding_context_params(n_ctx: usize, embeddings: bool) -> LlamaContextParams {
+    let mut params = LlamaContextParams::default()
+        .with_n_ctx(Some(
+            std::num::NonZeroU32::new(n_ctx as u32).expect("n_ctx must be > 0"),
+        ))
+        .with_embeddings(embeddings);
+    params = params
+        .with_n_batch(n_ctx as u32)
+        .with_n_ubatch(n_ctx as u32);
+    params
+}
+
 #[async_trait]
 impl EmbeddingProvider for LlamaCppEmbeddingProvider {
+    /// Generates an embedding for `input` using a fresh llama context per call.
+    ///
+    /// Input longer than `n_ctx` tokens is truncated with a warning rather than rejected.
+    ///
+    /// # Arguments
+    /// * `input` - The text to embed; must not be empty or whitespace-only.
+    ///
+    /// # Returns
+    /// The (optionally L2-normalized) embedding vector, or an `EmbeddingError` on invalid input,
+    /// tokenization, context creation or decode failure.
     async fn generate_embeddings(&self, input: &str) -> Result<Vec<f32>, EmbeddingError> {
         if input.trim().is_empty() {
             return Err(EmbeddingError::InvalidInput("Input text cannot be empty".to_string()));
         }
 
         // Create a new context for this request
-        let mut context_params = LlamaContextParams::default();
-        context_params = context_params.with_n_ctx(Some(std::num::NonZeroU32::new(self.config.n_ctx as u32).unwrap()));
-        context_params = context_params.with_embeddings(self.config.embedding);
-        // Non-causal (BERT-style) embedding models must process the whole sequence in a
-        // single physical micro-batch. llama.cpp defaults n_ubatch to 512, and an input
-        // larger than that aborts the entire process (GGML_ASSERT), so size both batches
-        // to the context window.
-        context_params = context_params
-            .with_n_batch(self.config.n_ctx as u32)
-            .with_n_ubatch(self.config.n_ctx as u32);
+        let context_params = embedding_context_params(self.config.n_ctx, self.config.embedding);
 
         let backend = get_global_backend()
             .map_err(|e| EmbeddingError::ProviderError(format!("Failed to get global backend: {}", e)))?;
@@ -300,5 +326,104 @@ impl EmbeddingProvider for LlamaCppEmbeddingProvider {
 
     fn name(&self) -> &str {
         "llama-cpp"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The original bug: llama.cpp defaults n_ubatch to 512, and an embedding
+    // input longer than that aborted the whole process with a GGML_ASSERT.
+    // The fix sizes both batches to the context window; this test pins that
+    // invariant without loading a model.
+    #[test]
+    fn context_params_size_batches_to_n_ctx() {
+        for n_ctx in [2048usize, 32768] {
+            let params = embedding_context_params(n_ctx, true);
+            assert_eq!(params.n_ctx(), Some(std::num::NonZeroU32::new(n_ctx as u32).unwrap()));
+            assert_eq!(params.n_batch(), n_ctx as u32);
+            assert_eq!(params.n_ubatch(), n_ctx as u32);
+        }
+    }
+
+
+
+    // End-to-end regression tests against a real GGUF model. Ignored by default:
+    // run with `cargo test --features embedding,native -- --ignored` and set
+    // ERH_TEST_EMBEDDING_MODEL to the path of a nomic-embed-text-v1.5 GGUF.
+    fn embedding_model_path() -> Option<PathBuf> {
+        std::env::var("ERH_TEST_EMBEDDING_MODEL")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+    }
+
+    fn provider() -> LlamaCppEmbeddingProvider {
+        let path = embedding_model_path().expect(
+            "set ERH_TEST_EMBEDDING_MODEL to a nomic-embed-text-v1.5 GGUF path to run this test",
+        );
+        LlamaCppEmbeddingProvider::new(LlamaCppConfig::new(path))
+            .expect("failed to load embedding model")
+    }
+
+    fn long_input(tokens: usize) -> String {
+        // nomic-embed's tokenizer yields roughly one token per word for plain
+        // English, so repeat words to exceed the 512-token default micro-batch
+        // and the 2048-token context window with a good margin.
+        "word ".repeat(tokens)
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn embed_input_longer_than_default_ubatch() {
+        // Previously aborted the whole process (GGML_ASSERT); must return a
+        // valid embedding instead.
+        let provider = provider();
+        let input = long_input(1024);
+        let n_tokens = provider.tokenize(&input).expect("tokenize").len();
+        assert!(
+            n_tokens > 512 && n_tokens <= provider.config.n_ctx,
+            "precondition: input must exceed the 512 default ubatch but fit n_ctx, got {n_tokens} tokens"
+        );
+        let embedding = provider
+            .generate_embeddings(&input)
+            .await
+            .expect("embedding inputs > 512 tokens must not abort");
+        assert_eq!(embedding.len(), 768);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn embed_input_over_n_ctx_truncates() {
+        let provider = provider();
+        let input = long_input(4096);
+        let n_tokens = provider.tokenize(&input).expect("tokenize").len();
+        assert!(
+            n_tokens > provider.config.n_ctx,
+            "precondition: input must exceed n_ctx ({}) to hit truncation, got {n_tokens} tokens",
+            provider.config.n_ctx
+        );
+        let embedding = provider
+            .generate_embeddings(&input)
+            .await
+            .expect("over-long input must truncate, not fail");
+        assert_eq!(embedding.len(), 768);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn embed_short_input_still_works() {
+        // Guards against the batch fix breaking the common path.
+        let provider = provider();
+        let embedding = provider
+            .generate_embeddings("hello world")
+            .await
+            .expect("short input must embed");
+        assert_eq!(embedding.len(), 768);
+
+        // L2-normalized: |v| ~= 1.0
+        let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-3, "embedding should be L2-normalized, |v| = {norm}");
     }
 }

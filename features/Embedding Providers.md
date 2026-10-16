@@ -103,6 +103,17 @@ pub struct ProviderConfig {
   - Uses `llama-cpp-rs` for local model inference.
   - Supports GPU acceleration via CUDA or Metal.
   - Implements model caching to avoid reloading the model for each request.
+  - Batch sizing: non-causal (BERT-style) embedding models such as nomic-embed must process the whole input in one
+    micro-batch. llama.cpp defaults `n_ubatch` to 512 and aborts the whole process (`GGML_ASSERT`) on longer input, so
+    `n_batch` and `n_ubatch` are both set to `n_ctx` (default 2048).
+  - Over-long input: tokens beyond `n_ctx` are truncated with a warning instead of failing (matches Ollama's default
+    `truncate=true`).
+- **Testing**:
+  - Unit tests pin the `n_batch = n_ubatch = n_ctx` invariant without a model.
+  - End-to-end regression tests (input over 512 tokens, input over `n_ctx`, short input) are `#[ignore]`d and need a
+    nomic-embed-text-v1.5 GGUF:
+    `ERH_TEST_EMBEDDING_MODEL=/path/to/model.gguf cargo test --features embedding --lib embedding::native -- --ignored`.
+    Without the batch or truncation fix they abort with SIGABRT.
 - **Error Handling**:
   - Maps `llama-cpp` errors to `EmbeddingError::InternalError`.
   - Handles model loading failures with `EmbeddingError::ProviderUnavailable`.
