@@ -35,6 +35,37 @@ mod tests {
         assert_eq!(cfg_all.n_gpu_layers, i32::MAX);
     }
 
+    /// The KV-cache builders store exactly the values passed, and `None`
+    /// restores the default (no override). Needs no model or GPU.
+    #[test]
+    fn test_config_with_kv_cache_types() {
+        use crate::native::model::KvCacheType;
+
+        // Default leaves both unset (llama.cpp f16 default untouched).
+        let cfg = LlamaCppConfig::new("/models/model.gguf");
+        assert_eq!(cfg.kv_type_k, None);
+        assert_eq!(cfg.kv_type_v, None);
+
+        // Builders store the given values.
+        let cfg = LlamaCppConfig::new("/models/model.gguf")
+            .with_kv_cache_type_k(Some(KvCacheType::Q8_0))
+            .with_kv_cache_type_v(Some(KvCacheType::Q8_0));
+        assert_eq!(cfg.kv_type_k, Some(KvCacheType::Q8_0));
+        assert_eq!(cfg.kv_type_v, Some(KvCacheType::Q8_0));
+
+        // q4_0 and mixed combinations are stored as-is too.
+        let cfg = LlamaCppConfig::new("/models/model.gguf")
+            .with_kv_cache_type_k(Some(KvCacheType::Q4_0))
+            .with_kv_cache_type_v(Some(KvCacheType::F16));
+        assert_eq!(cfg.kv_type_k, Some(KvCacheType::Q4_0));
+        assert_eq!(cfg.kv_type_v, Some(KvCacheType::F16));
+
+        // Passing None clears a previously set value.
+        let cfg = cfg.with_kv_cache_type_k(None).with_kv_cache_type_v(None);
+        assert_eq!(cfg.kv_type_k, None);
+        assert_eq!(cfg.kv_type_v, None);
+    }
+
     #[cfg(feature = "reasoning")]
     #[test]
     #[ignore]

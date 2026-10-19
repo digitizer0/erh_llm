@@ -10,6 +10,10 @@ use super::tool::Tool;
 use super::chat::ChatMessage;
 use super::chat::ChatRole;
 
+// Re-exported so applications (e.g. ullabella) can name KV-cache types in their
+// own config plumbing without taking a direct `llama-cpp-2` dependency.
+pub use llama_cpp_2::context::params::KvCacheType;
+
 /// System hint produced by `ReasoningMode::Disabled`.
 const NO_THINK_HINT: &str = "/no_think";
 /// An already-closed, empty reasoning block; placed after the assistant marker it makes
@@ -95,6 +99,27 @@ pub struct LlamaCppConfig {
     /// Has no effect when `n_gpu_layers` is `0` (nothing is offloaded anyway).
     pub offload_kqv: bool,
 
+    /// KV-cache data type for the K tensor.
+    ///
+    /// `None` (the default) leaves llama.cpp's own default (f16) untouched, so
+    /// behavior is unchanged unless explicitly configured. Quantized values
+    /// such as [`KvCacheType::Q8_0`] shrink the KV cache in VRAM roughly in
+    /// proportion to the type's width. Skipped by serde because `KvCacheType`
+    /// implements neither `Serialize` nor `Deserialize`; set it through
+    /// [`LlamaCppConfig::with_kv_cache_type_k`].
+    #[serde(skip)]
+    pub kv_type_k: Option<KvCacheType>,
+
+    /// KV-cache data type for the V tensor.
+    ///
+    /// `None` (the default) leaves llama.cpp's own default (f16) untouched.
+    /// A quantized V cache requires flash attention, which is force-enabled at
+    /// context creation when this is set to anything other than
+    /// [`KvCacheType::F16`] or [`KvCacheType::F32`]. Skipped by serde; set it
+    /// through [`LlamaCppConfig::with_kv_cache_type_v`].
+    #[serde(skip)]
+    pub kv_type_v: Option<KvCacheType>,
+
     /// Reasoning mode applied to all chat calls from this model.
     #[cfg(feature = "reasoning")]
     pub reasoning: ReasoningMode,
@@ -112,6 +137,8 @@ impl Default for LlamaCppConfig {
             n_gpu_layers: i32::MAX,
             n_batch: 4096,
             offload_kqv: true,
+            kv_type_k: None,
+            kv_type_v: None,
             #[cfg(feature = "reasoning")]
             reasoning: ReasoningMode::default(),
         }
@@ -155,6 +182,26 @@ impl LlamaCppConfig {
     /// to system RAM (`false`) to free VRAM at the cost of decode speed.
     pub fn with_offload_kqv(mut self, enabled: bool) -> Self {
         self.offload_kqv = enabled;
+        self
+    }
+
+    /// Set the KV-cache data type for the K tensor.
+    ///
+    /// Passing `None` (the default) keeps llama.cpp's own default (f16), so the
+    /// generated context parameters are byte-for-byte identical to a config
+    /// that never touched this option.
+    pub fn with_kv_cache_type_k(mut self, type_k: Option<KvCacheType>) -> Self {
+        self.kv_type_k = type_k;
+        self
+    }
+
+    /// Set the KV-cache data type for the V tensor.
+    ///
+    /// Passing `None` (the default) keeps llama.cpp's own default (f16).
+    /// Setting a quantized type force-enables flash attention at context
+    /// creation, as required by llama.cpp for a quantized V cache.
+    pub fn with_kv_cache_type_v(mut self, type_v: Option<KvCacheType>) -> Self {
+        self.kv_type_v = type_v;
         self
     }
 }
@@ -397,7 +444,6 @@ impl NativeModel {
         reasoning_hint: Option<&'static str>,
     ) -> Result<String> {
         use llama_cpp_2::{
-            context::params::LlamaContextParams,
             sampling::LlamaSampler,
             token::data_array::LlamaTokenDataArray,
         };
@@ -423,11 +469,7 @@ impl NativeModel {
             reasoning_hint,
         )?;
 
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
-            .with_n_threads(self.config.n_threads.try_into().unwrap_or(4))
-            .with_n_batch(self.config.n_batch)
-            .with_offload_kqv(self.config.offload_kqv);
+        let ctx_params = self.build_context_params();
 
         let backend = get_global_backend()?;
         let mut ctx = self.inner.new_context(backend, ctx_params)
@@ -511,6 +553,61 @@ impl NativeModel {
         Ok(generated)
     }
 
+    /// Build the llama.cpp context parameters shared by `generate_raw` and
+    /// `generate_raw_stream`.
+    ///
+    /// Sets `n_ctx`, `n_threads`, `n_batch` and `offload_kqv` from the model
+    /// config, then applies the optional KV-cache data types. When the V type
+    /// is set to anything other than `F16`/`F32`, flash attention is
+    /// force-enabled because llama.cpp does not support a quantized V cache
+    /// without it; in every other case the policy is left at llama.cpp's own
+    /// default (auto). Logs the effective K type, V type and flash-attention
+    /// policy once per context creation.
+    ///
+    /// # Returns
+    /// A fully populated `LlamaContextParams` ready for `LlamaModel::new_context`.
+    fn build_context_params(&self) -> llama_cpp_2::context::params::LlamaContextParams {
+        use llama_cpp_2::context::params::LlamaContextParams;
+
+        let mut params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
+            .with_n_threads(self.config.n_threads.try_into().unwrap_or(4))
+            .with_n_batch(self.config.n_batch)
+            .with_offload_kqv(self.config.offload_kqv);
+
+        // Only call with_type_k/with_type_v when configured: `None` leaves
+        // llama.cpp's own default (f16) in place, which is byte-for-byte
+        // identical to a config that never set the option.
+        if let Some(type_k) = self.config.kv_type_k {
+            params = params.with_type_k(type_k);
+        }
+        if let Some(type_v) = self.config.kv_type_v {
+            params = params.with_type_v(type_v);
+        }
+
+        // llama.cpp requires flash attention for a quantized V cache: any V
+        // type other than f16/f32 forces the enabled policy. Otherwise the
+        // policy is not touched (llama.cpp default: auto), including when only
+        // K is quantized.
+        let flash_attn_forced = matches!(
+            self.config.kv_type_v,
+            Some(v) if !matches!(v, KvCacheType::F16 | KvCacheType::F32)
+        );
+        if flash_attn_forced {
+            params = params
+                .with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED);
+        }
+
+        log::info!(
+            "llama.cpp context: KV cache type_k = {:?}, type_v = {:?}, flash_attn = {}",
+            params.type_k(),
+            params.type_v(),
+            if flash_attn_forced { "enabled (required for quantized V)" } else { "auto (llama.cpp default)" }
+        );
+
+        params
+    }
+
     /// Like [`Self::generate_raw`] but invokes `on_token` after each generated
     /// token so the caller can forward tokens incrementally (e.g. over SSE).
     fn generate_raw_stream(
@@ -521,7 +618,6 @@ impl NativeModel {
         reasoning_hint: Option<&'static str>,
     ) -> Result<String> {
         use llama_cpp_2::{
-            context::params::LlamaContextParams,
             sampling::LlamaSampler,
             token::data_array::LlamaTokenDataArray,
         };
@@ -539,11 +635,7 @@ impl NativeModel {
             reasoning_hint,
         )?;
 
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
-            .with_n_threads(self.config.n_threads.try_into().unwrap_or(4))
-            .with_n_batch(self.config.n_batch)
-            .with_offload_kqv(self.config.offload_kqv);
+        let ctx_params = self.build_context_params();
 
         let backend = get_global_backend()?;
         let mut ctx = self.inner.new_context(backend, ctx_params)
