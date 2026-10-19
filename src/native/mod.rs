@@ -60,7 +60,7 @@ pub use chat::{ChatMessage, ChatRole, ChatSession};
 use huggingface_hub::RepoDownloadFileParams;
 pub use model::{LlamaCppConfig as MyLlamaCppConfig, NativeModel};
 #[cfg(feature = "reasoning")]
-pub use reasoning::ReasoningMode;
+pub use reasoning::{ReasoningMode, ThinkBudget};
 #[cfg(feature = "tools")]
 pub use tool::{Tool, ToolCall, ToolResult};
 

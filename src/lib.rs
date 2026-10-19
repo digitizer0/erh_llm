@@ -547,6 +547,7 @@ impl Query {
                     session.messages(),
                     #[cfg(feature = "tools")] &[],
                     &qwen_config.reasoning,
+                    qwen_config.max_think_tokens,
                 )?;
                 response.content
             }
@@ -626,6 +627,7 @@ impl Query {
                     session.messages(),
                     #[cfg(feature = "tools")] &[],
                     &qwen_config.reasoning,
+                    qwen_config.max_think_tokens,
                 )?;
                 response.content
             }
@@ -713,6 +715,7 @@ impl Query {
                     &mut |token| filter.push(&token, &mut *on_chunk),
                     #[cfg(feature = "tools")] &[],
                     &qwen_config.reasoning,
+                    qwen_config.max_think_tokens,
                 );
                 let response = if multi_thread {
                     tokio::task::block_in_place(run)?

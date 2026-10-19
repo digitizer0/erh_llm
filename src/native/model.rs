@@ -123,6 +123,28 @@ pub struct LlamaCppConfig {
     /// Reasoning mode applied to all chat calls from this model.
     #[cfg(feature = "reasoning")]
     pub reasoning: ReasoningMode,
+
+    /// Maximum tokens the model may spend inside `…` reasoning
+    /// blocks before the block is force-closed and generation continues
+    /// with the answer.
+    ///
+    /// Guards against reasoning repetition loops: a Qwen3.5-family model
+    /// can restate the same reasoning forever, running to `max_new_tokens`
+    /// (tens of seconds on consumer GPUs) while holding the model's
+    /// generation lock, which blocks every other surface. The budget is
+    /// cumulative per generation and never resets, so a model that re-opens
+    /// a think block after being closed is closed again on its next token.
+    /// `0` disables the guard.
+    ///
+    /// [Builder]: LlamaCppConfig::with_max_think_tokens
+    #[serde(default = "default_max_think_tokens")]
+    pub max_think_tokens: u32,
+}
+
+/// Default think budget: enough for genuine reasoning on typical prompts,
+/// small enough to cut a repetition loop within a few seconds.
+const fn default_max_think_tokens() -> u32 {
+    512
 }
 
 impl Default for LlamaCppConfig {
@@ -141,6 +163,7 @@ impl Default for LlamaCppConfig {
             kv_type_v: None,
             #[cfg(feature = "reasoning")]
             reasoning: ReasoningMode::default(),
+            max_think_tokens: default_max_think_tokens(),
         }
     }
 }
@@ -202,6 +225,15 @@ impl LlamaCppConfig {
     /// creation, as required by llama.cpp for a quantized V cache.
     pub fn with_kv_cache_type_v(mut self, type_v: Option<KvCacheType>) -> Self {
         self.kv_type_v = type_v;
+        self
+    }
+
+    /// Set the maximum number of tokens the model may spend inside
+    /// `…` reasoning blocks before the block is force-closed.
+    ///
+    /// See [`LlamaCppConfig::max_think_tokens`]; `0` disables the guard.
+    pub fn with_max_think_tokens(mut self, max_think_tokens: u32) -> Self {
+        self.max_think_tokens = max_think_tokens;
         self
     }
 }
@@ -281,6 +313,7 @@ impl NativeModel {
             #[cfg(feature = "tools")]
             tools,
             self.default_reasoning_hint(),
+            self.config.max_think_tokens,
         )
     }
 
@@ -291,9 +324,11 @@ impl NativeModel {
     /// mode must be supplied per call rather than read from the cached config.
     ///
     /// # Arguments
-    /// * `messages`  – the full conversation history.
-    /// * `tools`     – available tools (ignored when the `tools` feature is disabled).
-    /// * `reasoning` – reasoning mode to request for this call.
+    /// * `messages`        – the full conversation history.
+    /// * `tools`           – available tools (ignored when the `tools` feature is disabled).
+    /// * `reasoning`       – reasoning mode to request for this call.
+    /// * `max_think_tokens` – reasoning budget for this call (see
+    ///   [`LlamaCppConfig::max_think_tokens`]); `0` disables the guard.
     ///
     /// # Errors
     /// Returns `Err` if inference fails.
@@ -303,12 +338,14 @@ impl NativeModel {
         messages: &[ChatMessage],
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning: &ReasoningMode,
+        max_think_tokens: u32,
     ) -> Result<ChatMessage> {
         self.chat_with_hint(
             messages,
             #[cfg(feature = "tools")]
             tools,
             reasoning.system_hint(),
+            max_think_tokens,
         )
     }
 
@@ -318,12 +355,14 @@ impl NativeModel {
         messages: &[ChatMessage],
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
+        max_think_tokens: u32,
     ) -> Result<ChatMessage> {
         let raw = self.generate_raw(
             messages,
             #[cfg(feature = "tools")]
             tools,
             reasoning_hint,
+            max_think_tokens,
         )?;
 
         #[cfg(feature = "reasoning")]
@@ -377,6 +416,7 @@ impl NativeModel {
             #[cfg(feature = "tools")]
             tools,
             self.default_reasoning_hint(),
+            self.config.max_think_tokens,
         )
     }
 
@@ -384,10 +424,12 @@ impl NativeModel {
     /// instead of the mode the model was loaded with.
     ///
     /// # Arguments
-    /// * `messages`  – the full conversation history.
-    /// * `on_token`  – callback invoked for every generated token string.
-    /// * `tools`     – available tools (ignored when the `tools` feature is disabled).
-    /// * `reasoning` – reasoning mode to request for this call.
+    /// * `messages`        – the full conversation history.
+    /// * `on_token`        – callback invoked for every generated token string.
+    /// * `tools`           – available tools (ignored when the `tools` feature is disabled).
+    /// * `reasoning`       – reasoning mode to request for this call.
+    /// * `max_think_tokens` – reasoning budget for this call (see
+    ///   [`LlamaCppConfig::max_think_tokens`]); `0` disables the guard.
     ///
     /// # Errors
     /// Returns `Err` if inference fails.
@@ -398,6 +440,7 @@ impl NativeModel {
         on_token: &mut dyn FnMut(String),
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning: &ReasoningMode,
+        max_think_tokens: u32,
     ) -> Result<String> {
         self.chat_stream_with_hint(
             messages,
@@ -405,6 +448,7 @@ impl NativeModel {
             #[cfg(feature = "tools")]
             tools,
             reasoning.system_hint(),
+            max_think_tokens,
         )
     }
 
@@ -415,6 +459,7 @@ impl NativeModel {
         on_token: &mut dyn FnMut(String),
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
+        max_think_tokens: u32,
     ) -> Result<String> {
         let raw = self.generate_raw_stream(
             messages,
@@ -422,6 +467,7 @@ impl NativeModel {
             #[cfg(feature = "tools")]
             tools,
             reasoning_hint,
+            max_think_tokens,
         )?;
 
         #[cfg(feature = "reasoning")]
@@ -442,6 +488,7 @@ impl NativeModel {
         messages: &[ChatMessage],
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
+        max_think_tokens: u32,
     ) -> Result<String> {
         use llama_cpp_2::{
             sampling::LlamaSampler,
@@ -516,6 +563,11 @@ impl NativeModel {
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;
 
+        // Think budget: force-closes a looping reasoning block so it cannot
+        // run to `max_new_tokens` while holding the generation lock.
+        #[cfg(feature = "reasoning")]
+        let mut think_budget = crate::native::reasoning::ThinkBudget::new(max_think_tokens);
+
         loop {
             let candidates = ctx.candidates_ith(batch.n_tokens() - 1);
             let mut candidates_p = LlamaTokenDataArray::from_iter(candidates, false);
@@ -544,6 +596,17 @@ impl NativeModel {
                 .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             n_cur += 1;
+
+            // Reasoning budget: once the model has spent `max_think_tokens`
+            // tokens inside `…` blocks, inject `` and continue
+            // with the answer. The closing tag is fed to the context like any
+            // other token and appended to `generated` so `split_thinking` still
+            // separates the parts.
+            #[cfg(feature = "reasoning")]
+            if think_budget.push(&token_str) {
+                self.force_think_close(&mut ctx, &mut batch, &mut n_cur)?;
+                generated.push_str(crate::native::reasoning::THINK_CLOSE);
+            }
 
             if n_cur >= self.config.max_new_tokens as i32 + tokens.len() as i32 {
                 break;
@@ -608,6 +671,47 @@ impl NativeModel {
         params
     }
 
+    /// Decodes the think closing tag into the context, ending the reasoning
+    /// block and letting the model continue with the answer.
+    ///
+    /// Called by the generation loops when [`ThinkBudget`] reports the
+    /// reasoning budget as exhausted. The tag's tokens are fed like any other
+    /// batch and `n_cur` is advanced accordingly, so later tokens continue at
+    /// the right KV-cache position. The caller is responsible for appending
+    /// the tag to its output string (and streaming it in streaming mode).
+    ///
+    /// # Arguments
+    /// * `ctx`    – the active llama.cpp context.
+    /// * `batch` – the reusable batch (cleared before adding).
+    /// * `n_cur` – current KV position; advanced by the number of tag tokens.
+    fn force_think_close(
+        &self,
+        ctx: &mut llama_cpp_2::context::LlamaContext,
+        batch: &mut llama_cpp_2::llama_batch::LlamaBatch,
+        n_cur: &mut i32,
+    ) -> Result<()> {
+        #[cfg(feature = "reasoning")]
+        {
+            let close_tokens = self
+                .inner
+                .str_to_token(
+                    crate::native::reasoning::THINK_CLOSE,
+                    llama_cpp_2::model::AddBos::Never,
+                )
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            batch.clear();
+            for (i, token) in close_tokens.iter().enumerate() {
+                batch
+                    .add(*token, *n_cur + i as i32, &[0], i + 1 == close_tokens.len())
+                    .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            }
+            ctx.decode(batch)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            *n_cur += close_tokens.len() as i32;
+        }
+        Ok(())
+    }
+
     /// Like [`Self::generate_raw`] but invokes `on_token` after each generated
     /// token so the caller can forward tokens incrementally (e.g. over SSE).
     fn generate_raw_stream(
@@ -616,6 +720,7 @@ impl NativeModel {
         on_token: &mut dyn FnMut(String),
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
+        max_think_tokens: u32,
     ) -> Result<String> {
         use llama_cpp_2::{
             sampling::LlamaSampler,
@@ -678,6 +783,11 @@ impl NativeModel {
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;
 
+        // See the identical guard in `generate_raw`: force-close a looping
+        // reasoning block instead of burning the whole token budget on it.
+        #[cfg(feature = "reasoning")]
+        let mut think_budget = crate::native::reasoning::ThinkBudget::new(max_think_tokens);
+
         loop {
             let candidates = ctx.candidates_ith(batch.n_tokens() - 1);
             let mut candidates_p = LlamaTokenDataArray::from_iter(candidates, false);
@@ -706,6 +816,17 @@ impl NativeModel {
                 .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             n_cur += 1;
+
+            // Reasoning budget (see `generate_raw`). The injected closing tag is
+            // also streamed so a `ThinkStreamFilter` downstream switches to
+            // answer mode exactly when the context does.
+            #[cfg(feature = "reasoning")]
+            if think_budget.push(&token_str) {
+                self.force_think_close(&mut ctx, &mut batch, &mut n_cur)?;
+                let close = crate::native::reasoning::THINK_CLOSE;
+                generated.push_str(close);
+                on_token(close.to_string());
+            }
 
             if n_cur >= self.config.max_new_tokens as i32 + tokens.len() as i32 {
                 break;

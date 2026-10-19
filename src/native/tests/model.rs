@@ -14,6 +14,19 @@ mod tests {
         assert_eq!(cfg.n_threads, 4);
         assert_eq!(cfg.max_new_tokens, 2048);
         assert_eq!(cfg.n_gpu_layers, i32::MAX);
+        #[cfg(feature = "reasoning")]
+        assert_eq!(cfg.max_think_tokens, 512);
+    }
+
+    /// The think-budget builder overrides the default; `0` (guard disabled) is kept.
+    #[test]
+    fn test_max_think_tokens_builder() {
+        let cfg = LlamaCppConfig::new("/models/model.gguf")
+            .with_max_think_tokens(64);
+        assert_eq!(cfg.max_think_tokens, 64);
+        let cfg = LlamaCppConfig::new("/models/model.gguf")
+            .with_max_think_tokens(0);
+        assert_eq!(cfg.max_think_tokens, 0);
     }
 
     #[test]
