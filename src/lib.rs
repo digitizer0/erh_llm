@@ -263,6 +263,10 @@ pub struct Query {
     /// loaded model's config); see [`Query::with_sampling`].
     #[cfg(feature="native")]
     sampling: crate::native::model::SamplingOverrides,
+    /// Statistics of this query's last native generation (real token counts and
+    /// phase timings); see [`Query::last_generation_stats`].
+    #[cfg(feature="native")]
+    gen_stats: Arc<std::sync::Mutex<Option<crate::native::model::GenerationStats>>>,
     /// The database row ID of the last message stored in history.
     /// Populated after a successful [`Query::execute`], [`Query::send`], or
     /// [`Query::send_with_system`] call.  `None` if history is disabled or the
@@ -405,6 +409,14 @@ impl Query {
     pub fn with_sampling(mut self, sampling: crate::native::model::SamplingOverrides) -> Self {
         self.sampling = sampling;
         self
+    }
+
+    /// Measured statistics of the last native generation run by this query: real
+    /// prompt/generated token counts and prefill/decode durations. `None` before the
+    /// first generation, for non-native backends, or after a failed generation.
+    #[cfg(feature="native")]
+    pub fn last_generation_stats(&self) -> Option<crate::native::model::GenerationStats> {
+        *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Requests cancellation of this query's in-flight native generation.
@@ -647,6 +659,7 @@ impl Query {
                 .await;
                 abandon.disarm();
                 let response = joined.map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
+                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
                 response.content
             }
             // For other backends fall back to a single concatenated prompt.
@@ -751,6 +764,7 @@ impl Query {
                 .await;
                 abandon.disarm();
                 let response = joined.map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
+                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
                 response.content
             }
             // Add other LLMs here as needed
@@ -858,6 +872,7 @@ impl Query {
                     run()?
                 };
                 filter.finish(&mut *on_chunk);
+                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
                 response
             }
             _ => {

@@ -49,6 +49,15 @@ pub(crate) struct ResolvedSampling {
 }
 
 impl LlamaCppConfig {
+    /// Effective generation cap: a positive request override may only lower the
+    /// configured `max_new_tokens` (the context reservation is sized from it).
+    pub(crate) fn effective_max_new(&self, overrides: Option<&SamplingOverrides>) -> u32 {
+        overrides
+            .and_then(|o| o.max_new_tokens)
+            .filter(|n| *n > 0)
+            .map_or(self.max_new_tokens, |n| n.min(self.max_new_tokens))
+    }
+
     /// Merges per-request overrides over this config's sampling settings.
     ///
     /// # Arguments
@@ -86,6 +95,17 @@ mod sampling_override_tests {
         assert_eq!((r.temperature, r.seed, r.top_k), (0.0, Some(99), 33));
         assert!(SamplingOverrides::default().is_empty());
         assert!(!o.is_empty());
+    }
+
+    /// A request cap may only lower `max_new_tokens`; zero and absent keep the config value.
+    #[test]
+    fn max_new_override_only_lowers() {
+        let cfg = LlamaCppConfig { max_new_tokens: 100, ..LlamaCppConfig::default() };
+        let with = |n| SamplingOverrides { max_new_tokens: Some(n), ..Default::default() };
+        assert_eq!(cfg.effective_max_new(None), 100);
+        assert_eq!(cfg.effective_max_new(Some(&with(10))), 10);
+        assert_eq!(cfg.effective_max_new(Some(&with(500))), 100);
+        assert_eq!(cfg.effective_max_new(Some(&with(0))), 100);
     }
 }
 
@@ -250,6 +270,23 @@ pub struct LlamaCppConfig {
 }
 
 
+/// Measured statistics of the most recent native generation.
+///
+/// Real tokenizer counts and wall-clock phase timings, so callers (the Ollama
+/// facade's `prompt_eval_count` / `eval_count` / `*_duration`, benchmarks) do not
+/// have to estimate from character counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GenerationStats {
+    /// Prompt length in tokens as tokenized for llama.cpp.
+    pub prompt_tokens: u32,
+    /// Tokens generated (including any forced `</think>` close).
+    pub generated_tokens: u32,
+    /// Time spent evaluating the prompt (prefill) before the first token.
+    pub prefill: std::time::Duration,
+    /// Time spent generating tokens after the prefill.
+    pub decode: std::time::Duration,
+}
+
 /// Per-request sampling overrides layered over the model's load-time config.
 ///
 /// The model (and its config) is cached and shared across requests, so request-level
@@ -271,6 +308,9 @@ pub struct SamplingOverrides {
     pub presence_penalty: Option<f32>,
     /// RNG seed for reproducible output.
     pub seed: Option<u32>,
+    /// Cap on generated tokens for this request (lowers, never raises, the
+    /// configured `max_new_tokens`; `0` is ignored).
+    pub max_new_tokens: Option<u32>,
 }
 
 impl SamplingOverrides {
@@ -464,9 +504,21 @@ pub struct NativeModel {
     /// the (often fully GPU-offloaded) model weights and risking an out-of-memory
     /// failure that depends on request timing rather than a fixed capacity limit.
     pub(crate) generation_lock: std::sync::Mutex<()>,
+
+    /// Statistics of the last completed generation; written while the generation
+    /// lock is held, read via [`NativeModel::last_stats`].
+    pub(crate) last_stats: std::sync::Mutex<Option<GenerationStats>>,
 }
 
 impl NativeModel {
+    /// Statistics of the most recent completed generation, if any.
+    ///
+    /// Callers that serialize generation (the `Query` gate) should read this right
+    /// after their own call returns, before releasing their turn.
+    pub fn last_stats(&self) -> Option<GenerationStats> {
+        *self.last_stats.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Load a local language model from the GGUF file specified in `config`.
     ///
     /// # Errors
@@ -482,7 +534,12 @@ impl NativeModel {
         let params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers.try_into().unwrap_or(u32::MAX));
         let inner = LlamaModel::load_from_file(backend, &config.model_path, &params)
             .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-        Ok(NativeModel { config, inner, generation_lock: std::sync::Mutex::new(()) })
+        Ok(NativeModel {
+            config,
+            inner,
+            generation_lock: std::sync::Mutex::new(()),
+            last_stats: std::sync::Mutex::new(None),
+        })
     }
 
     /// Run a single chat completion round.
@@ -809,12 +866,13 @@ impl NativeModel {
         // prompt (plus room for generation) doesn't fit, llama.cpp fails deep
         // inside `decode()` with an opaque "NoKvCacheSlot" error. Check up front
         // and fail with a message that tells the caller what to do about it.
-        let needed = tokens.len() as u64 + self.config.max_new_tokens as u64;
+        let max_new = self.config.effective_max_new(sampling);
+        let needed = tokens.len() as u64 + max_new as u64;
         if needed > self.config.context_size as u64 {
             return Err(ErhLlmError::NativeError(format!(
                 "Prompt requires {} tokens (plus {} reserved for generation) but context_size is only {}. \
                  Increase `context_size` in the model config or shorten the input.",
-                tokens.len(), self.config.max_new_tokens, self.config.context_size
+                tokens.len(), max_new, self.config.context_size
             )));
         }
 
@@ -824,6 +882,7 @@ impl NativeModel {
         // calls, filling the KV cache incrementally. Only the very last token
         // overall needs logits computed (`is_last`), since sampling only reads
         // from the final position once the whole prompt is in the cache.
+        let prefill_start = std::time::Instant::now();
         let n_batch = self.config.n_batch.max(1) as usize;
         let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(n_batch, 1);
         let total = tokens.len();
@@ -845,6 +904,8 @@ impl NativeModel {
             pos += chunk.len() as i32;
         }
 
+        let prefill = prefill_start.elapsed();
+        let decode_start = std::time::Instant::now();
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;
         let mut sampler = self.build_sampler(sampling);
@@ -891,11 +952,17 @@ impl NativeModel {
                 generated.push_str(crate::native::reasoning::THINK_CLOSE);
             }
 
-            if n_cur >= self.config.max_new_tokens as i32 + tokens.len() as i32 {
+            if n_cur >= max_new as i32 + tokens.len() as i32 {
                 break;
             }
         }
 
+        *self.last_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(GenerationStats {
+            prompt_tokens: tokens.len() as u32,
+            generated_tokens: (n_cur - tokens.len() as i32).max(0) as u32,
+            prefill,
+            decode: decode_start.elapsed(),
+        });
         Ok(generated)
     }
 
@@ -1083,18 +1150,20 @@ impl NativeModel {
         // `context_size` tokens regardless of free GPU/CPU memory, so an
         // oversized prompt must fail here with a clear message rather than
         // deep inside `decode()` as an opaque "NoKvCacheSlot" error.
-        let needed = tokens.len() as u64 + self.config.max_new_tokens as u64;
+        let max_new = self.config.effective_max_new(sampling);
+        let needed = tokens.len() as u64 + max_new as u64;
         if needed > self.config.context_size as u64 {
             return Err(ErhLlmError::NativeError(format!(
                 "Prompt requires {} tokens (plus {} reserved for generation) but context_size is only {}. \
                  Increase `context_size` in the model config or shorten the input.",
-                tokens.len(), self.config.max_new_tokens, self.config.context_size
+                tokens.len(), max_new, self.config.context_size
             )));
         }
 
         // See the identical rationale in `generate_raw`: llama.cpp requires
         // n_tokens_all <= cparams.n_batch per decode() call, so long prompts
         // must be fed in chunks rather than in one call.
+        let prefill_start = std::time::Instant::now();
         let n_batch = self.config.n_batch.max(1) as usize;
         let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(n_batch, 1);
         let total = tokens.len();
@@ -1116,6 +1185,8 @@ impl NativeModel {
             pos += chunk.len() as i32;
         }
 
+        let prefill = prefill_start.elapsed();
+        let decode_start = std::time::Instant::now();
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;
         let mut sampler = self.build_sampler(sampling);
@@ -1162,11 +1233,17 @@ impl NativeModel {
                 on_token(close.to_string());
             }
 
-            if n_cur >= self.config.max_new_tokens as i32 + tokens.len() as i32 {
+            if n_cur >= max_new as i32 + tokens.len() as i32 {
                 break;
             }
         }
 
+        *self.last_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(GenerationStats {
+            prompt_tokens: tokens.len() as u32,
+            generated_tokens: (n_cur - tokens.len() as i32).max(0) as u32,
+            prefill,
+            decode: decode_start.elapsed(),
+        });
         Ok(generated)
     }
 

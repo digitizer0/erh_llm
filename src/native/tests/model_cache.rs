@@ -51,6 +51,7 @@ async fn test_model_cache_release() {
         config: MyLlamaCppConfig::new("/dummy/path"),
         inner: unsafe { std::mem::zeroed() },
         generation_lock: std::sync::Mutex::new(()),
+        last_stats: std::sync::Mutex::new(None),
     });
     guard.insert("test-key".to_string(), (dummy_model, Instant::now() + Duration::from_secs(300)));
     drop(guard);
@@ -93,6 +94,7 @@ fn test_cache_arc_sharing() {
         config: MyLlamaCppConfig::new("/test/path"),
         inner: unsafe { std::mem::zeroed() },
         generation_lock: std::sync::Mutex::new(()),
+        last_stats: std::sync::Mutex::new(None),
     });
 
     let arc_clone = mock_model.clone();
