@@ -50,6 +50,14 @@ pub enum EmbeddingError {
     #[error("No provider available")]
     NoProviderAvailable,
 
+    /// The embed worker's job queue is full (back-pressure under load).
+    #[error("Embedding queue full — worker is saturated, try again later")]
+    QueueFull,
+
+    /// The embed worker did not finish the job within the configured timeout.
+    #[error("Embedding request timed out")]
+    Timeout,
+
     /// Global client not initialized.
     #[error("Global embedding client not initialized")]
     GlobalClientNotInitialized,

@@ -101,8 +101,17 @@ pub struct ProviderConfig {
   ```
 - **Implementation Details**:
   - Uses `llama-cpp-rs` for local model inference.
-  - Supports GPU acceleration via CUDA or Metal.
-  - Implements model caching to avoid reloading the model for each request.
+  - Runs on a dedicated embed worker thread that owns the model and reuses a single llama context for the process
+    lifetime — no llama.cpp C work runs on async runtime threads, so a burst of embed requests cannot starve a host
+    process's other async work (chat, servers).
+  - Back-pressure: jobs are queued on a bounded channel (`queue_depth`, default 64); a full queue returns
+    `EmbeddingError::QueueFull` immediately instead of growing without bound, and jobs that outlive `timeout`
+    (default 30 s) surface as `EmbeddingError::Timeout`.
+  - Panic isolation: a panic inside a job is caught, the context is rebuilt from the leaked model, and the worker
+    keeps serving the next job — an embed crash is no longer a full-process outage.
+  - Model loading happens at construction (fail fast on bad path/corrupt GGUF); the model is deliberately leaked at
+    a stable address so the persistent context can hold `&'static LlamaModel`.
+  - The KV cache is cleared before every job so sequential results cannot leak state between requests.
   - Batch sizing: non-causal (BERT-style) embedding models such as nomic-embed must process the whole input in one
     micro-batch. llama.cpp defaults `n_ubatch` to 512 and aborts the whole process (`GGML_ASSERT`) on longer input, so
     `n_batch` and `n_ubatch` are both set to `n_ctx` (default 2048).
@@ -110,9 +119,10 @@ pub struct ProviderConfig {
     `truncate=true`).
 - **Testing**:
   - Unit tests pin the `n_batch = n_ubatch = n_ctx` invariant without a model.
-  - End-to-end regression tests (input over 512 tokens, input over `n_ctx`, short input) are `#[ignore]`d and need a
+  - End-to-end regression tests (input over 512 tokens, input over `n_ctx`, short input, sequential-reuse parity,
+    queue-full back-pressure, timeout, worker panic recovery, concurrent burst) are `#[ignore]`d and need a
     nomic-embed-text-v1.5 GGUF:
-    `ERH_TEST_EMBEDDING_MODEL=/path/to/model.gguf cargo test --features embedding --lib embedding::native -- --ignored`.
+    `ERH_TEST_EMBEDDING_MODEL=/path/to/model.gguf cargo test --features embedding,native --lib embedding:: -- --ignored`.
     Without the batch or truncation fix they abort with SIGABRT.
 - **Error Handling**:
   - Maps `llama-cpp` errors to `EmbeddingError::InternalError`.
