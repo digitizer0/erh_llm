@@ -292,7 +292,7 @@ impl NativeModel {
     ///
     /// The function automatically:
     /// - Prepends a `/think` or `/no_think` hint when reasoning is configured.
-    /// - Strips `<think>…</think>` blocks from the raw output and stores them
+    /// - Strips reasoning blocks from the raw output and stores them
     ///   in the returned [`ChatMessage::reasoning`] field.
     /// - Parses tool-call JSON when the `tools` feature is enabled.
     ///
@@ -314,6 +314,7 @@ impl NativeModel {
             tools,
             self.default_reasoning_hint(),
             self.config.max_think_tokens,
+            None,
         )
     }
 
@@ -340,12 +341,38 @@ impl NativeModel {
         reasoning: &ReasoningMode,
         max_think_tokens: u32,
     ) -> Result<ChatMessage> {
+        self.chat_with_reasoning_stoppable(
+            messages,
+            #[cfg(feature = "tools")]
+            tools,
+            reasoning,
+            max_think_tokens,
+            None,
+        )
+    }
+
+    /// Like [`Self::chat_with_reasoning`], but the generation loop polls `stop`
+    /// between tokens and aborts with [`ErhLlmError::Cancelled`] once it is set
+    /// (e.g. on a client disconnect).
+    ///
+    /// # Arguments
+    /// * `stop` – optional stop flag polled between generated tokens.
+    #[cfg(feature = "reasoning")]
+    pub fn chat_with_reasoning_stoppable(
+        &self,
+        messages: &[ChatMessage],
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning: &ReasoningMode,
+        max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<ChatMessage> {
         self.chat_with_hint(
             messages,
             #[cfg(feature = "tools")]
             tools,
             reasoning.system_hint(),
             max_think_tokens,
+            stop,
         )
     }
 
@@ -356,6 +383,7 @@ impl NativeModel {
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<ChatMessage> {
         let raw = self.generate_raw(
             messages,
@@ -363,6 +391,7 @@ impl NativeModel {
             tools,
             reasoning_hint,
             max_think_tokens,
+            stop,
         )?;
 
         #[cfg(feature = "reasoning")]
@@ -417,6 +446,7 @@ impl NativeModel {
             tools,
             self.default_reasoning_hint(),
             self.config.max_think_tokens,
+            None,
         )
     }
 
@@ -442,6 +472,33 @@ impl NativeModel {
         reasoning: &ReasoningMode,
         max_think_tokens: u32,
     ) -> Result<String> {
+        self.chat_stream_with_reasoning_stoppable(
+            messages,
+            on_token,
+            #[cfg(feature = "tools")]
+            tools,
+            reasoning,
+            max_think_tokens,
+            None,
+        )
+    }
+
+    /// Like [`Self::chat_stream_with_reasoning`], but the generation loop polls
+    /// `stop` between tokens and aborts with [`ErhLlmError::Cancelled`] once it
+    /// is set (e.g. on a client disconnect).
+    ///
+    /// # Arguments
+    /// * `stop` – optional stop flag polled between generated tokens.
+    #[cfg(feature = "reasoning")]
+    pub fn chat_stream_with_reasoning_stoppable(
+        &self,
+        messages: &[ChatMessage],
+        on_token: &mut dyn FnMut(String),
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning: &ReasoningMode,
+        max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String> {
         self.chat_stream_with_hint(
             messages,
             on_token,
@@ -449,6 +506,7 @@ impl NativeModel {
             tools,
             reasoning.system_hint(),
             max_think_tokens,
+            stop,
         )
     }
 
@@ -460,6 +518,7 @@ impl NativeModel {
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<String> {
         let raw = self.generate_raw_stream(
             messages,
@@ -468,6 +527,7 @@ impl NativeModel {
             tools,
             reasoning_hint,
             max_think_tokens,
+            stop,
         )?;
 
         #[cfg(feature = "reasoning")]
@@ -483,12 +543,18 @@ impl NativeModel {
     }
 
     /// Low-level token-by-token generation using the llama.cpp back-end.
+    ///
+    /// When `stop` is provided, the generation loop polls it between tokens
+    /// and aborts with [`ErhLlmError::Cancelled`] once it is set — so a request
+    /// whose caller went away (client disconnect) stops at its next token
+    /// boundary instead of burning the token budget while holding the lock.
     fn generate_raw(
         &self,
         messages: &[ChatMessage],
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<String> {
         use llama_cpp_2::{
             sampling::LlamaSampler,
@@ -569,6 +635,12 @@ impl NativeModel {
         let mut think_budget = crate::native::reasoning::ThinkBudget::new(max_think_tokens);
 
         loop {
+            if let Some(stop) = stop
+                && stop.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(ErhLlmError::Cancelled);
+            }
+
             let candidates = ctx.candidates_ith(batch.n_tokens() - 1);
             let mut candidates_p = LlamaTokenDataArray::from_iter(candidates, false);
 
@@ -714,6 +786,9 @@ impl NativeModel {
 
     /// Like [`Self::generate_raw`] but invokes `on_token` after each generated
     /// token so the caller can forward tokens incrementally (e.g. over SSE).
+    ///
+    /// When `stop` is provided, the generation loop polls it between tokens and
+    /// aborts with [`ErhLlmError::Cancelled`] once it is set (client disconnect).
     fn generate_raw_stream(
         &self,
         messages: &[ChatMessage],
@@ -721,6 +796,7 @@ impl NativeModel {
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<String> {
         use llama_cpp_2::{
             sampling::LlamaSampler,
@@ -789,6 +865,12 @@ impl NativeModel {
         let mut think_budget = crate::native::reasoning::ThinkBudget::new(max_think_tokens);
 
         loop {
+            if let Some(stop) = stop
+                && stop.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(ErhLlmError::Cancelled);
+            }
+
             let candidates = ctx.candidates_ith(batch.n_tokens() - 1);
             let mut candidates_p = LlamaTokenDataArray::from_iter(candidates, false);
 

@@ -2,6 +2,46 @@
 
 Task instruction for the agent implementing this feature. For durable project rules, follow `AGENTS.md` — this document is the spec for THIS feature only and can be deleted once the work lands. Document for implementing this feature is placed in `features/Operation Queueing System.md`.
 
+## Landed implementation (2026-10-21): the generation gate
+
+The parts of this spec that all surfaces actually needed shipped as
+[`crate::native::generation_gate`] (`src/native/generation_gate.rs`) — a
+bounded, prioritized admission gate for native (llama.cpp) generation — plus a
+`Query` integration layer. The older `queue` module (`ResourceLimitedQueue`,
+`NativeQueue`, `QueryRouter`) remains as library scaffolding but is **not wired
+into the chat paths**; the gate superseded it for the serving use case because
+generation is serialized by the model's internal `generation_lock` anyway, and
+what was missing was bounded, prioritized *admission*, not another executor.
+
+What the gate provides (see the module docs for rationale):
+
+- **Bounded waiting room** — `GenerationGateConfig { capacity, max_wait }`
+  (default 8 / 120 s). Beyond capacity: `ErhLlmError::QueueFull`, which the
+  Ullabella facade maps to HTTP 503 (before a stream starts) or 500-family
+  status replies (non-stream).
+- **Priority** — `Priority::Interactive` (default) before `Priority::Batch`;
+  FIFO within a class. `Query::with_priority` sets it; batch callers
+  (harvesters, teacher runs) should opt down to `Priority::Batch`.
+- **Wait timeout** — `ErhLlmError::TimeoutError` after `max_wait`.
+- **Cancellation** — `Query::cancel()` / `Query::cancel_flag()` plus automatic
+  cancellation: a dropped acquire future or dropped granted turn marks the
+  request stopped, and the generation loops poll the flag between tokens and
+  abort with `ErhLlmError::Cancelled`. A disconnected client (send fails in
+  the chunk forwarder) cancels the generation instead of burning the token
+  budget while holding the gate.
+- **Process-wide gate** — `install_global_gate` (Ullabella calls it at startup
+  from `[llama_cpp.generation_queue]` in `config.toml`), `global_gate()` for
+  default-configured access.
+
+Also fixed as part of the same task: the non-stream native `Query` arms now run
+the synchronous llama.cpp call via `spawn_blocking` (previously it occupied a
+Tokio runtime worker for the whole generation); the streaming arm already used
+`block_in_place`.
+
+Coverage: `native::generation_gate::tests` (7 tests: fast-path grant, queue
+behind held turn, QueueFull, wait timeout, interactive-preempts-batch with
+FIFO tie-break, dropped-waiter slot reaping, release-on-drop).
+
 ## Goal
 
 Implement a priority-based queueing system for managing LLM queries, embedding generation, and tool calls. The system must support configurable rate limits, resource constraints, and load balancing across multiple providers. Key objectives:

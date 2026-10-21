@@ -247,9 +247,18 @@ pub struct Query {
     /// Model cache TTL (time-to-live) configuration for native LLM models.
     #[cfg(feature="native")]
     model_cache_ttl: Option<std::time::Duration>,
-    /// Model cache for native LLM models to avoid reloading on every call.
+    /// Model cache for native LLM models to avoid reloading models on every call.
     #[cfg(feature="native")]
     model_cache: Option<Arc<crate::native::model_cache::ModelCache>>,
+    /// Priority used when queueing for the native generation gate
+    /// (interactive traffic is served before batch work).
+    #[cfg(feature="native")]
+    priority: crate::native::generation_gate::Priority,
+    /// Stop flag for the in-flight native generation (set by
+    /// [`Query::cancel`] or by the generation gate when the request is
+    /// abandoned); polled between tokens by the generation loop.
+    #[cfg(feature="native")]
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     /// The database row ID of the last message stored in history.
     /// Populated after a successful [`Query::execute`], [`Query::send`], or
     /// [`Query::send_with_system`] call.  `None` if history is disabled or the
@@ -362,6 +371,51 @@ impl Query {
     pub fn with_model_cache(mut self, cache: Arc<crate::native::model_cache::ModelCache>) -> Self {
         self.model_cache = Some(cache);
         self
+    }
+
+    /// Sets the priority this query's generation request uses when queueing
+    /// for the native generation gate.
+    ///
+    /// Interactive traffic (web UI chat, facade `/api/chat`, `/v1`) should use
+    /// [`Priority::Interactive`] (the default); batch work (ingestion,
+    /// harvesters, teacher runs) should use [`Priority::Batch`] so it yields
+    /// to human turns.
+    ///
+    /// Ignored for non-native backends.
+    #[cfg(feature="native")]
+    pub fn with_priority(
+        mut self,
+        priority: crate::native::generation_gate::Priority,
+    ) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Requests cancellation of this query's in-flight native generation.
+    ///
+    /// The generation loop polls the flag between tokens and aborts with
+    /// [`ErhLlmError::Cancelled`] at the next token boundary. Safe to call at
+    /// any time: before generation starts it arms the flag so the first loop
+    /// iteration aborts; after generation it is a no-op. For non-native
+    /// backends this is a no-op.
+    ///
+    /// Typical use: an SSE handler notices the client disconnected (its
+    /// channel sends fail) and cancels the query so a runaway generation does
+    /// not keep burning the token budget while holding the generation gate.
+    #[cfg(feature="native")]
+    pub fn cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A clone of this query's cancellation flag.
+    ///
+    /// Store it in a callback (e.g. a chunk forwarder) and set it when the
+    /// request should stop — equivalent to [`Query::cancel`] without
+    /// borrowing the query. See [`Query::cancel`] for the semantics.
+    #[cfg(feature="native")]
+    pub fn cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
 
@@ -525,7 +579,7 @@ impl Query {
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
             }
-            #[cfg(feature = "native")]
+            #[cfg(feature="native")]
             LLM::Native(qwen_config) => {
                 use crate::native::chat::ChatSession;
                 let history = self.read_history()?;
@@ -535,6 +589,17 @@ impl Query {
                 let model_key = qwen_config.model_path.to_string_lossy().into_owned();
                 let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300)); // Default 5 minutes
                 let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
+
+                // Admission gate: bounded, prioritized queue above the model's
+                // internal serialization. QueueFull/TimeoutError propagate to
+                // the caller (facades map them to 503); dropping the waiter on
+                // scope exit releases the turn and stops the generation.
+                // The gate shares this query's cancel flag.
+                let gate = crate::native::generation_gate::global_gate();
+                let _turn = gate
+                    .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
+                    .await?;
+
                 let mut session = ChatSession::with_system(&system);
                 for h in &history {
                     session.push_user(&h.user_message);
@@ -543,12 +608,25 @@ impl Query {
                 session.push_user(&user_query);
                 // The cached model is shared across requests, so apply this query's
                 // own reasoning mode rather than the one it was first loaded with.
-                let response = model.chat_with_reasoning(
-                    session.messages(),
-                    #[cfg(feature = "tools")] &[],
-                    &qwen_config.reasoning,
-                    qwen_config.max_think_tokens,
-                )?;
+                // Run the synchronous llama.cpp call on the blocking pool: it can
+                // take tens of seconds and must not occupy a runtime worker.
+                let messages = session.messages().to_vec();
+                let reasoning = qwen_config.reasoning.clone();
+                let max_think = qwen_config.max_think_tokens;
+                let model_for_call = std::sync::Arc::clone(&model);
+                let cancel = Arc::clone(&self.cancel);
+                let response = tokio::task::spawn_blocking(move || {
+                    model_for_call.chat_with_reasoning_stoppable(
+                        &messages,
+                        #[cfg(feature = "tools")]
+                        &[],
+                        &reasoning,
+                        max_think,
+                        Some(&cancel),
+                    )
+                })
+                .await
+                .map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
                 response.content
             }
             // For other backends fall back to a single concatenated prompt.
@@ -607,7 +685,7 @@ impl Query {
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
             }
-            #[cfg(feature = "native")]
+            #[cfg(feature="native")]
             LLM::Native(qwen_config) => {
                 use crate::native::chat::ChatSession;
                 let history = self.read_history()?;
@@ -617,18 +695,38 @@ impl Query {
                 let model_key = qwen_config.model_path.to_string_lossy().into_owned();
                 let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300)); // Default 5 minutes
                 let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
+
+                // Admission gate (see the identical arm in send_raw_with_system).
+                // The gate shares this query's cancel flag: `Query::cancel` and
+                // gate-driven cancellation (dropped waiter) both stop the loop.
+                let gate = crate::native::generation_gate::global_gate();
+                let _turn = gate
+                    .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
+                    .await?;
+
                 let mut session = ChatSession::new();
                 for h in &history {
                     session.push_user(&h.user_message);
                     session.push_assistant(&h.bot_response);
                 }
                 session.push_user(&text);
-                let response = model.chat_with_reasoning(
-                    session.messages(),
-                    #[cfg(feature = "tools")] &[],
-                    &qwen_config.reasoning,
-                    qwen_config.max_think_tokens,
-                )?;
+                let messages = session.messages().to_vec();
+                let reasoning = qwen_config.reasoning.clone();
+                let max_think = qwen_config.max_think_tokens;
+                let model_for_call = std::sync::Arc::clone(&model);
+                let cancel = Arc::clone(&self.cancel);
+                let response = tokio::task::spawn_blocking(move || {
+                    model_for_call.chat_with_reasoning_stoppable(
+                        &messages,
+                        #[cfg(feature = "tools")]
+                        &[],
+                        &reasoning,
+                        max_think,
+                        Some(&cancel),
+                    )
+                })
+                .await
+                .map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
                 response.content
             }
             // Add other LLMs here as needed
@@ -700,9 +798,20 @@ impl Query {
                 session.push_user(&composed.user);
 
                 // Stream tokens incrementally via callback. The filter routes
-                // `<think>` content to `__THINK__:`-prefixed chunks so clients get
+                // reasoning content to `__THINK__:`-prefixed chunks so clients get
                 // the same split the Ollama path produces.
                 let mut filter = crate::native::reasoning::ThinkStreamFilter::new();
+
+                // Admission gate: bounded, prioritized queue above the model's
+                // internal serialization. The granted turn lives for the whole
+                // stream; dropping it on scope exit frees the slot for the next
+                // request and stops the generation loop. The gate shares this
+                // query's cancel flag, so `Query::cancel` stops the stream too.
+                let gate = crate::native::generation_gate::global_gate();
+                let _turn = gate
+                    .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
+                    .await?;
+
                 // `chat_stream` is a synchronous llama.cpp loop. Run it via
                 // `block_in_place` on a multi-thread runtime so the worker's other
                 // tasks (e.g. flushing `on_chunk` output to the client) keep running
@@ -710,12 +819,13 @@ impl Query {
                 let multi_thread = tokio::runtime::Handle::try_current()
                     .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
                     .unwrap_or(false);
-                let mut run = || model.chat_stream_with_reasoning(
+                let mut run = || model.chat_stream_with_reasoning_stoppable(
                     session.messages(),
                     &mut |token| filter.push(&token, &mut *on_chunk),
                     #[cfg(feature = "tools")] &[],
                     &qwen_config.reasoning,
                     qwen_config.max_think_tokens,
+                    Some(&self.cancel),
                 );
                 let response = if multi_thread {
                     tokio::task::block_in_place(run)?

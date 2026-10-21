@@ -44,6 +44,11 @@ pub enum ErhLlmError {
     #[error("Timeout error: {0}")]
     TimeoutError(String),
 
+    /// Generation was cancelled before finishing (the caller went away or set
+    /// the request's stop flag, e.g. on a client disconnect).
+    #[error("Generation cancelled")]
+    Cancelled,
+
     /// A Tiberius (MSSQL) database error.
     #[cfg(feature = "mssql_hist")]
     #[error("MSSQL error: {0}")]
