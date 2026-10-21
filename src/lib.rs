@@ -259,6 +259,10 @@ pub struct Query {
     /// abandoned); polled between tokens by the generation loop.
     #[cfg(feature="native")]
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-request sampling overrides for the native backend (layered over the
+    /// loaded model's config); see [`Query::with_sampling`].
+    #[cfg(feature="native")]
+    sampling: crate::native::model::SamplingOverrides,
     /// The database row ID of the last message stored in history.
     /// Populated after a successful [`Query::execute`], [`Query::send`], or
     /// [`Query::send_with_system`] call.  `None` if history is disabled or the
@@ -388,6 +392,18 @@ impl Query {
         priority: crate::native::generation_gate::Priority,
     ) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Sets per-request sampling overrides (temperature, top-p, top-k, penalties,
+    /// seed) for the native backend.
+    ///
+    /// The loaded model is cached and shared, so these are applied when the sampler
+    /// is built for each generation; unset fields keep the model's configured value.
+    /// Ignored for non-native backends.
+    #[cfg(feature="native")]
+    pub fn with_sampling(mut self, sampling: crate::native::model::SamplingOverrides) -> Self {
+        self.sampling = sampling;
         self
     }
 
@@ -615,6 +631,7 @@ impl Query {
                 let max_think = qwen_config.max_think_tokens;
                 let model_for_call = std::sync::Arc::clone(&model);
                 let cancel = Arc::clone(&self.cancel);
+                let sampling = self.sampling;
                 let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
                 let joined = tokio::task::spawn_blocking(move || {
                     model_for_call.chat_with_reasoning_stoppable(
@@ -624,6 +641,7 @@ impl Query {
                         &reasoning,
                         max_think,
                         Some(&cancel),
+                        Some(&sampling),
                     )
                 })
                 .await;
@@ -717,6 +735,7 @@ impl Query {
                 let max_think = qwen_config.max_think_tokens;
                 let model_for_call = std::sync::Arc::clone(&model);
                 let cancel = Arc::clone(&self.cancel);
+                let sampling = self.sampling;
                 let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
                 let joined = tokio::task::spawn_blocking(move || {
                     model_for_call.chat_with_reasoning_stoppable(
@@ -726,6 +745,7 @@ impl Query {
                         &reasoning,
                         max_think,
                         Some(&cancel),
+                        Some(&sampling),
                     )
                 })
                 .await;
@@ -830,6 +850,7 @@ impl Query {
                     &qwen_config.reasoning,
                     qwen_config.max_think_tokens,
                     Some(&self.cancel),
+                    Some(&self.sampling),
                 );
                 let response = if multi_thread {
                     tokio::task::block_in_place(run)?

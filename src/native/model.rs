@@ -36,6 +36,59 @@ fn generation_prefix(reasoning_hint: Option<&str>) -> &'static str {
     }
 }
 
+/// Effective sampling settings for one generation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ResolvedSampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: i32,
+    pub presence_penalty: f32,
+    pub seed: Option<u32>,
+}
+
+impl LlamaCppConfig {
+    /// Merges per-request overrides over this config's sampling settings.
+    ///
+    /// # Arguments
+    /// * `overrides` – request-level settings; unset fields keep the config value.
+    ///
+    /// # Returns
+    /// The effective settings used to build the sampler chain.
+    pub(crate) fn resolve_sampling(&self, overrides: Option<&SamplingOverrides>) -> ResolvedSampling {
+        let o = overrides.copied().unwrap_or_default();
+        ResolvedSampling {
+            temperature: o.temperature.unwrap_or(self.temperature),
+            top_p: o.top_p.unwrap_or(self.top_p),
+            top_k: o.top_k.unwrap_or(self.top_k),
+            repeat_penalty: o.repeat_penalty.unwrap_or(self.repeat_penalty),
+            repeat_last_n: o.repeat_last_n.unwrap_or(self.repeat_last_n),
+            presence_penalty: o.presence_penalty.unwrap_or(self.presence_penalty),
+            seed: o.seed.or(self.seed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sampling_override_tests {
+    use super::*;
+
+    /// Overrides win field by field; unset fields keep the config value.
+    #[test]
+    fn overrides_layer_over_config() {
+        let cfg = LlamaCppConfig::default().with_top_k(33).with_seed(Some(7));
+        let base = cfg.resolve_sampling(None);
+        assert_eq!((base.top_k, base.seed, base.temperature), (33, Some(7), 0.7));
+
+        let o = SamplingOverrides { temperature: Some(0.0), seed: Some(99), ..Default::default() };
+        let r = cfg.resolve_sampling(Some(&o));
+        assert_eq!((r.temperature, r.seed, r.top_k), (0.0, Some(99), 33));
+        assert!(SamplingOverrides::default().is_empty());
+        assert!(!o.is_empty());
+    }
+}
+
 /// Neutralizes chat-template control tokens inside message content.
 ///
 /// The prompt is tokenized with special-token parsing enabled, so a user message (or
@@ -196,6 +249,36 @@ pub struct LlamaCppConfig {
     pub max_think_tokens: u32,
 }
 
+
+/// Per-request sampling overrides layered over the model's load-time config.
+///
+/// The model (and its config) is cached and shared across requests, so request-level
+/// settings such as an Ollama `options.temperature` or `options.seed` must be passed at
+/// call time. `None` fields keep the loaded model's value.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingOverrides {
+    /// Sampling temperature (`<= 0` = greedy).
+    pub temperature: Option<f32>,
+    /// Nucleus-sampling cutoff.
+    pub top_p: Option<f32>,
+    /// Top-k cutoff (`0` disables).
+    pub top_k: Option<u32>,
+    /// Repetition penalty (`1.0` disables).
+    pub repeat_penalty: Option<f32>,
+    /// Penalty window in tokens.
+    pub repeat_last_n: Option<i32>,
+    /// Presence penalty.
+    pub presence_penalty: Option<f32>,
+    /// RNG seed for reproducible output.
+    pub seed: Option<u32>,
+}
+
+impl SamplingOverrides {
+    /// True when no field is set (the model's own config applies unchanged).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// Default top-k cutoff (the Qwen-recommended value).
 const fn default_top_k() -> u32 {
@@ -429,6 +512,7 @@ impl NativeModel {
             self.default_reasoning_hint(),
             self.config.max_think_tokens,
             None,
+            None,
         )
     }
 
@@ -462,6 +546,7 @@ impl NativeModel {
             reasoning,
             max_think_tokens,
             None,
+            None,
         )
     }
 
@@ -479,6 +564,7 @@ impl NativeModel {
         reasoning: &ReasoningMode,
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
     ) -> Result<ChatMessage> {
         self.chat_with_hint(
             messages,
@@ -487,6 +573,7 @@ impl NativeModel {
             reasoning.system_hint(),
             max_think_tokens,
             stop,
+            sampling,
         )
     }
 
@@ -498,6 +585,7 @@ impl NativeModel {
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
     ) -> Result<ChatMessage> {
         let raw = self.generate_raw(
             messages,
@@ -506,6 +594,7 @@ impl NativeModel {
             reasoning_hint,
             max_think_tokens,
             stop,
+            sampling,
         )?;
 
         #[cfg(feature = "reasoning")]
@@ -561,6 +650,7 @@ impl NativeModel {
             self.default_reasoning_hint(),
             self.config.max_think_tokens,
             None,
+            None,
         )
     }
 
@@ -594,6 +684,7 @@ impl NativeModel {
             reasoning,
             max_think_tokens,
             None,
+            None,
         )
     }
 
@@ -612,6 +703,7 @@ impl NativeModel {
         reasoning: &ReasoningMode,
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
     ) -> Result<String> {
         self.chat_stream_with_hint(
             messages,
@@ -621,6 +713,7 @@ impl NativeModel {
             reasoning.system_hint(),
             max_think_tokens,
             stop,
+            sampling,
         )
     }
 
@@ -633,6 +726,7 @@ impl NativeModel {
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
     ) -> Result<String> {
         let raw = self.generate_raw_stream(
             messages,
@@ -642,6 +736,7 @@ impl NativeModel {
             reasoning_hint,
             max_think_tokens,
             stop,
+            sampling,
         )?;
 
         #[cfg(feature = "reasoning")]
@@ -669,6 +764,7 @@ impl NativeModel {
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
     ) -> Result<String> {
         use encoding_rs::UTF_8;
 
@@ -751,7 +847,7 @@ impl NativeModel {
 
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;
-        let mut sampler = self.build_sampler();
+        let mut sampler = self.build_sampler(sampling);
 
         // Think budget: force-closes a looping reasoning block so it cannot
         // run to `max_new_tokens` while holding the generation lock.
@@ -859,16 +955,18 @@ impl NativeModel {
     }
 
 
-    /// Builds the sampler chain for one generation.
+    /// Builds the sampler chain for one generation from the model config with
+    /// per-request `overrides` applied.
+    ///
     ///
     /// Order follows llama.cpp's own default: penalties, top-k, top-p, temperature,
     /// then a seeded random draw. A temperature `<= 0` selects greedy decoding after
     /// the penalties. The chain is created once per generation and kept across
     /// tokens, so penalties see the tokens generated so far (`sample` accepts each
     /// chosen token).
-    fn build_sampler(&self) -> llama_cpp_2::sampling::LlamaSampler {
+    fn build_sampler(&self, overrides: Option<&SamplingOverrides>) -> llama_cpp_2::sampling::LlamaSampler {
         use llama_cpp_2::sampling::LlamaSampler;
-        let c = &self.config;
+        let c = self.config.resolve_sampling(overrides);
         let mut chain = Vec::with_capacity(5);
         if c.repeat_last_n != 0 && (c.repeat_penalty != 1.0 || c.presence_penalty != 0.0) {
             chain.push(LlamaSampler::penalties(
@@ -949,6 +1047,7 @@ impl NativeModel {
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
     ) -> Result<String> {
         use encoding_rs::UTF_8;
 
@@ -1019,7 +1118,7 @@ impl NativeModel {
 
         let mut generated = String::new();
         let mut n_cur = tokens.len() as i32;
-        let mut sampler = self.build_sampler();
+        let mut sampler = self.build_sampler(sampling);
 
         // See the identical guard in `generate_raw`: force-close a looping
         // reasoning block instead of burning the whole token budget on it.
