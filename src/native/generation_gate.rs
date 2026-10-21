@@ -56,11 +56,23 @@ impl Default for Priority {
 struct Shared {
     /// Set when this request's turn has been granted.
     granted: AtomicBool,
-    /// Set when the caller gives up (dropped while queued, cancelled, or
-    /// the generation should stop). Checked by the generation token loop.
+    /// Gate-owned flag: set when the request is abandoned (dropped while
+    /// queued, timed out, or its granted turn released). Never shared with the
+    /// caller, so a finished or timed-out request cannot poison a reused
+    /// caller-side cancel flag.
     stop: Arc<AtomicBool>,
+    /// Caller-supplied cancel flag (e.g. a `Query`'s). Read-only for the gate:
+    /// a set flag makes the queue entry count as stopped.
+    external: Arc<AtomicBool>,
     /// Wakes the queued future when its turn arrives.
     notify: tokio::sync::Notify,
+}
+
+impl Shared {
+    /// True when either the gate or the caller requested this request to stop.
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.external.load(Ordering::Acquire)
+    }
 }
 
 /// One entry in the waiting heap.
@@ -155,12 +167,12 @@ impl GenerationGate {
 
     /// Drops queue entries whose callers went away, freeing their slots.
     fn reap_stopped(state: &mut GateState) {
-        if !state.heap.iter().any(|w| w.shared.stop.load(Ordering::Acquire)) {
+        if !state.heap.iter().any(|w| w.shared.is_stopped()) {
             return;
         }
         let mut live: Vec<Waiter> = Vec::with_capacity(state.heap.len());
         for w in state.heap.drain() {
-            if !w.shared.stop.load(Ordering::Acquire) {
+            if !w.shared.is_stopped() {
                 live.push(w);
             }
         }
@@ -170,13 +182,18 @@ impl GenerationGate {
     }
 
     /// Grants the freed turn to the next live waiter, skipping stopped ones.
+    /// Only grants while no turn is held: generation is serialized, so a
+    /// waiter timing out or being cancelled must not admit a second holder.
     fn grant_next(state: &mut GateState) {
+        if state.in_flight > 0 {
+            return;
+        }
         while let Some(top) = state.heap.peek() {
-            if top.shared.stop.load(Ordering::Acquire) {
+            if top.shared.is_stopped() {
                 state.heap.pop();
                 continue;
             }
-            let w = state.heap.pop().expect("peeked waiter must exist");
+            let Some(w) = state.heap.pop() else { return };
             w.shared.granted.store(true, Ordering::Release);
             state.in_flight += 1;
             w.shared.notify.notify_one();
@@ -218,7 +235,7 @@ impl GenerationGate {
         stop: Arc<AtomicBool>,
     ) -> Result<GenerationWaiter> {
         let shared = Arc::new(Shared {
-            stop,
+            external: stop,
             ..Shared::default()
         });
 
@@ -228,12 +245,27 @@ impl GenerationGate {
         // a live generation look cancelled).
         struct QueueGuard {
             shared: Arc<Shared>,
+            gate: Arc<GenerationGate>,
         }
         impl Drop for QueueGuard {
             fn drop(&mut self) {
-                // Only meaningful if still queued (not granted): the entry is
-                // reaped by the next gate operation.
+                // Mark the entry stopped (reaped by the next gate operation).
+                // If the turn was granted before this future observed it, the
+                // grant already counted as in flight and nobody else will
+                // release it — do so here or the gate wedges forever.
                 self.shared.stop.store(true, Ordering::Release);
+                // Checked under the state lock: grants happen under it too, so
+                // a grant cannot slip between the stop store and this check.
+                let mut state = self
+                    .gate
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.shared.granted.load(Ordering::Acquire) {
+                    state.in_flight = state.in_flight.saturating_sub(1);
+                }
+                GenerationGate::reap_stopped(&mut state);
+                GenerationGate::grant_next(&mut state);
             }
         }
         let mut guard = None;
@@ -266,7 +298,10 @@ impl GenerationGate {
                 shared: Arc::clone(&shared),
             });
             state.next_seq = seq + 1;
-            guard = Some(QueueGuard { shared: Arc::clone(&shared) });
+            guard = Some(QueueGuard {
+                shared: Arc::clone(&shared),
+                gate: Arc::clone(self),
+            });
         }
 
         // Wait for the turn, bounded by max_wait. Checking `granted` under
@@ -372,7 +407,7 @@ impl GenerationWaiter {
 
     /// Whether the caller requested this generation to stop.
     pub fn is_stopped(&self) -> bool {
-        self.shared.stop.load(Ordering::Acquire)
+        self.shared.is_stopped()
     }
 }
 
@@ -579,5 +614,45 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), second)
             .await
             .expect("next waiter granted after drop");
+    }
+
+    /// A waiter timing out while another request holds the turn must not admit a
+    /// second concurrent holder.
+    #[tokio::test]
+    async fn timeout_does_not_double_grant() {
+        let g = gate(4, Duration::from_millis(100));
+        let held = g.acquire(Priority::Interactive).await.expect("held");
+        let a = tokio::spawn({ let g = Arc::clone(&g); async move { g.acquire(Priority::Interactive).await } });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let b = tokio::spawn({ let g = Arc::clone(&g); async move { g.acquire(Priority::Interactive).await } });
+        // `a` times out first; `b` must not be granted while `held` is alive.
+        assert!(matches!(a.await.unwrap(), Err(ErhLlmError::TimeoutError(_))));
+        assert!(matches!(b.await.unwrap(), Err(ErhLlmError::TimeoutError(_))));
+        drop(held);
+        assert!(g.acquire(Priority::Interactive).await.is_ok());
+    }
+
+    /// A grant that races with the acquire future being dropped must not leak the turn.
+    #[tokio::test]
+    async fn dropped_after_grant_releases_turn() {
+        let g = gate(4, Duration::from_secs(5));
+        let held = g.acquire(Priority::Interactive).await.expect("held");
+        let queued = tokio::spawn({ let g = Arc::clone(&g); async move { g.acquire(Priority::Interactive).await } });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(held); // grants `queued`
+        queued.abort(); // dropped before (or just after) it observes the grant
+        let _ = queued.await;
+        let next = tokio::time::timeout(Duration::from_secs(1), g.acquire(Priority::Interactive)).await;
+        assert!(matches!(next, Ok(Ok(_))), "gate wedged: {next:?}");
+    }
+
+    /// The gate never writes to the caller's cancel flag.
+    #[tokio::test]
+    async fn caller_flag_is_not_poisoned() {
+        let g = gate(2, Duration::from_secs(1));
+        let flag = Arc::new(AtomicBool::new(false));
+        let w = g.acquire_with_stop(Priority::Interactive, Arc::clone(&flag)).await.expect("grant");
+        drop(w);
+        assert!(!flag.load(Ordering::Acquire));
     }
 }

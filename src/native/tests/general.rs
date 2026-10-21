@@ -309,3 +309,19 @@
         assert_eq!(config1.n_gpu_layers, config2.n_gpu_layers);
         assert_eq!(config1.n_threads, config2.n_threads);
     }
+
+#[tokio::test]
+async fn test_download_rejects_path_traversal_filename() {
+    let dir = tempdir().unwrap();
+    for name in ["../evil.gguf", "/etc/passwd", "a/../../b.gguf", ""] {
+        let result = download_model_from_hf(
+            "owner/repo",
+            name,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await;
+        let err = result.expect_err("unsafe filename must be rejected").to_string();
+        assert!(err.contains("Unsafe model filename"), "{name:?}: {err}");
+    }
+}

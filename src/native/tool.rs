@@ -42,13 +42,22 @@ impl Tool {
     }
 
     /// Serialize the tool into the JSON format expected by the chat template.
+    ///
+    /// An object schema without a `properties` key (a parameter-less tool) gets an
+    /// empty `properties` map, which chat templates and OpenAI-style clients expect.
     pub fn to_json(&self) -> serde_json::Value {
+        let mut parameters = self.parameters.clone();
+        if let Some(obj) = parameters.as_object_mut() {
+            if obj.get("type").and_then(|t| t.as_str()) == Some("object") {
+                obj.entry("properties").or_insert_with(|| serde_json::json!({}));
+            }
+        }
         serde_json::json!({
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": parameters,
             }
         })
     }

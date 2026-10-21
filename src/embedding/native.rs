@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 use async_trait::async_trait;
-use log::{error, warn};
+use log::{debug, error, warn};
 use tokio::sync::{mpsc, oneshot};
 use llama_cpp_2::{
     context::params::LlamaContextParams,
@@ -314,6 +314,12 @@ fn embed_worker_loop(
     };
 
     while let Some(job) = rx.blocking_recv() {
+        // The caller timed out or went away: nobody will read the reply, so skip
+        // the work instead of burning CPU on an abandoned job.
+        if job.reply.is_closed() {
+            debug!("embed worker skipping abandoned job");
+            continue;
+        }
         if job.stall_ms > 0 {
             // Test hook: simulates a slow embed so queue/timeout behaviour can
             // be observed without a real model load.
@@ -492,10 +498,10 @@ impl EmbedWorker {
     /// # Returns
     /// A vector of token IDs or an `EmbeddingError` if tokenization fails.
     fn tokenize(&self, input: &str) -> Result<Vec<i32>, EmbeddingError> {
-        let c_string = CString::new(input)
+        let _nul_check = CString::new(input)
             .map_err(|e| EmbeddingError::TokenizationError(format!("Failed to create CString: {e}")))?;
 
-        let tokens = self.context.model.str_to_token(c_string.to_str().unwrap(), llama_cpp_2::model::AddBos::Always)
+        let tokens = self.context.model.str_to_token(input, llama_cpp_2::model::AddBos::Always)
             .map_err(|e| EmbeddingError::TokenizationError(format!("Failed to tokenize: {e}")))?;
 
         Ok(tokens.into_iter().map(|t| t.0).collect())

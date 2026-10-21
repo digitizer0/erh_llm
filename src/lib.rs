@@ -615,7 +615,8 @@ impl Query {
                 let max_think = qwen_config.max_think_tokens;
                 let model_for_call = std::sync::Arc::clone(&model);
                 let cancel = Arc::clone(&self.cancel);
-                let response = tokio::task::spawn_blocking(move || {
+                let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
+                let joined = tokio::task::spawn_blocking(move || {
                     model_for_call.chat_with_reasoning_stoppable(
                         &messages,
                         #[cfg(feature = "tools")]
@@ -625,8 +626,9 @@ impl Query {
                         Some(&cancel),
                     )
                 })
-                .await
-                .map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
+                .await;
+                abandon.disarm();
+                let response = joined.map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
                 response.content
             }
             // For other backends fall back to a single concatenated prompt.
@@ -715,7 +717,8 @@ impl Query {
                 let max_think = qwen_config.max_think_tokens;
                 let model_for_call = std::sync::Arc::clone(&model);
                 let cancel = Arc::clone(&self.cancel);
-                let response = tokio::task::spawn_blocking(move || {
+                let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
+                let joined = tokio::task::spawn_blocking(move || {
                     model_for_call.chat_with_reasoning_stoppable(
                         &messages,
                         #[cfg(feature = "tools")]
@@ -725,8 +728,9 @@ impl Query {
                         Some(&cancel),
                     )
                 })
-                .await
-                .map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
+                .await;
+                abandon.disarm();
+                let response = joined.map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
                 response.content
             }
             // Add other LLMs here as needed
@@ -943,5 +947,36 @@ mod tests {
         // The actual ModelCache functionality would be tested in integration tests
         // with real model files, but this ensures the API is correct
         assert!(true); // Placeholder - API compilation test
+    }
+}
+
+/// Sets a cancel flag when dropped while armed.
+///
+/// Used around `spawn_blocking` generation: if the awaiting future is dropped
+/// (request timeout, client gone) the blocking thread keeps running, so the
+/// flag tells its token loop to stop. Disarmed on normal completion so a
+/// reused `Query` is not left cancelled.
+#[cfg(feature = "native")]
+struct CancelOnDrop(Option<Arc<std::sync::atomic::AtomicBool>>);
+
+#[cfg(feature = "native")]
+impl CancelOnDrop {
+    /// Creates an armed guard for `flag`.
+    fn armed(flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self(Some(flag))
+    }
+
+    /// Disarms the guard so dropping it no longer sets the flag.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(feature = "native")]
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }

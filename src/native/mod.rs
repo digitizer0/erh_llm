@@ -74,6 +74,30 @@ pub async fn download_model_from_hf(
 ) -> crate::errors::Result<PathBuf> {
     use std::fs;
 
+    // Validate inputs before touching the filesystem or network. The repo id must be
+    // exactly two non-empty segments, and the filename is joined onto `download_dir`,
+    // so it must not be absolute or contain `..` (path traversal).
+    let repo_parts: Vec<&str> = repo_id.split('/').collect();
+    let segment_ok = |s: &str| {
+        !s.is_empty() && s != "." && s != ".." && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    if repo_parts.len() != 2 || !repo_parts.iter().all(|s| segment_ok(s)) {
+        return Err(crate::errors::ErhLlmError::ConfigError(
+            "Repository ID must be in format 'owner/repo'".into(),
+        ));
+    }
+    {
+        use std::path::Component;
+        let fname = std::path::Path::new(filename);
+        if filename.is_empty()
+            || fname.components().any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(crate::errors::ErhLlmError::ConfigError(format!(
+                "Unsafe model filename {filename:?}: must be a relative path without '..'"
+            )));
+        }
+    }
+
     // Create download directory if it doesn't exist
     fs::create_dir_all(&download_dir)
         .map_err(|e| crate::errors::ErhLlmError::ConfigError(format!("Failed to create download directory: {}", e)))?;
@@ -88,15 +112,7 @@ pub async fn download_model_from_hf(
 
     log::info!("Downloading model {} from {} to {:?}", filename, repo_id, download_path);
 
-    // Download from Hugging Face Hub
-    // Split repo_id into owner and repo name (e.g., "owner/repo" -> "owner", "repo")
-    let repo_parts: Vec<&str> = repo_id.split('/').collect();
-    if repo_parts.len() != 2 {
-        return Err(crate::errors::ErhLlmError::ConfigError(
-            "Repository ID must be in format 'owner/repo'".into(),
-        ));
-    }
-
+    // Download from Hugging Face Hub (repo_parts validated above)
     let mut client_builder = huggingface_hub::HFClient::builder();
 
     if let Some(token) = hf_token {
