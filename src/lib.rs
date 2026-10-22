@@ -267,6 +267,11 @@ pub struct Query {
     /// phase timings); see [`Query::last_generation_stats`].
     #[cfg(feature="native")]
     gen_stats: Arc<std::sync::Mutex<Option<crate::native::model::GenerationStats>>>,
+    /// Conversation replay supplied by the caller instead of a history backend.
+    /// When non-empty, every generation path uses these turns as prior context
+    /// and nothing is persisted by [`Query`] itself (the caller owns storage).
+    /// See [`Query::with_history`].
+    injected_history: Vec<ChatMessage>,
     /// The database row ID of the last message stored in history.
     /// Populated after a successful [`Query::execute`], [`Query::send`], or
     /// [`Query::send_with_system`] call.  `None` if history is disabled or the
@@ -408,6 +413,23 @@ impl Query {
     #[cfg(feature="native")]
     pub fn with_sampling(mut self, sampling: crate::native::model::SamplingOverrides) -> Self {
         self.sampling = sampling;
+        self
+    }
+
+    /// Supplies the conversation replay for this query, replacing any history
+    /// backend.
+    ///
+    /// The turns are used as prior context by every generation path
+    /// ([`Query::execute`], [`Query::send`], [`Query::stream_execute`], …) in
+    /// chronological order, and [`Query`] persists nothing itself — the caller
+    /// owns storage. This is how embedders retire the built-in history backends:
+    /// replay comes from the caller's own store (e.g. a `messages` table).
+    ///
+    /// Setting an empty vec is equivalent to no history: single-turn behaviour.
+    #[must_use]
+    pub fn with_history(mut self, history: Vec<ChatMessage>) -> Self {
+        self.history = None;
+        self.injected_history = history;
         self
     }
 
@@ -573,10 +595,16 @@ impl Query {
         Ok(resp)
     }
 
-    /// Reads the chat history for the current session from the persistence layer.
+    /// Reads the conversation replay for this query.
     ///
-    /// Returns an empty vec when no history backend is configured.
+    /// Returns the caller-injected turns ([`Query::with_history`]) when set,
+    /// otherwise the history backend's rows for this chatuuid.
+    ///
+    /// Returns an empty vec when no history is configured.
     fn read_history(&self) -> Result<Vec<ChatMessage>> {
+        if !self.injected_history.is_empty() {
+            return Ok(self.injected_history.clone());
+        }
         if let Some(history) = &self.history {
             history.read(&self.setup.chatuuid)
         } else {
@@ -983,6 +1011,38 @@ mod tests {
         // The actual ModelCache functionality would be tested in integration tests
         // with real model files, but this ensures the API is correct
         assert!(true); // Placeholder - API compilation test
+    }
+
+    /// `with_history` replaces any history backend: the injected turns are
+    /// served to every generation path and nothing is persisted.
+    #[test]
+    fn with_history_replaces_backend_and_is_served() {
+        let turns = vec![
+            ChatMessage {
+                user: "u".into(),
+                user_message: "earlier question".into(),
+                bot_response: "earlier answer".into(),
+                chatuuid: "c1".into(),
+                ..Default::default()
+            },
+        ];
+        let q = Query::new(
+            LLM::Native(crate::native::model::LlamaCppConfig::new("/tmp/test.gguf")),
+            HistoryConfig::None,
+        )
+        .with_history(turns);
+
+        assert!(q.history.is_none(), "injected history must clear the backend");
+        assert_eq!(q.read_history().unwrap().len(), 1);
+        assert_eq!(q.read_history().unwrap()[0].user_message, "earlier question");
+
+        // Empty injection behaves like no history.
+        let q = Query::new(
+            LLM::Native(crate::native::model::LlamaCppConfig::new("/tmp/test.gguf")),
+            HistoryConfig::None,
+        )
+        .with_history(vec![]);
+        assert!(q.read_history().unwrap().is_empty());
     }
 }
 

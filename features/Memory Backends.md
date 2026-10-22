@@ -1,5 +1,13 @@
 # Feature: Memory Backends (erh-memory)
 
+> **Status 2026-10-22:** the built-in chat-history backends (`HistoryConfig::
+> Mysql`/`Sqlite`/`MsSql` — the `chat_history` tables) are RETIRED for new
+> integration. Multi-turn context is supplied by the embedder via
+> [`Query::with_history(Vec<ChatMessage>)`]: the caller reads turns from its
+> own conversation store (Ullabella uses its `messages` corpus table) and the
+> library persists nothing. The backends remain as optional library code for
+> existing embedders but are no longer the pattern for new ones.
+
 Task instruction for the agent implementing this feature. For durable project rules, follow `AGENTS.md` — this document is the spec for THIS feature only and can be deleted once the work lands. Document for implementing this feature is placed in `features/Memory Backends.md`.
 
 ## Goal
