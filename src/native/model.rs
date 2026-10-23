@@ -6,7 +6,7 @@ use crate::errors::{ErhLlmError, Result};
 use super::backend::get_global_backend;
 
 #[cfg(feature = "tools")]
-use super::tool::Tool;
+use super::tool::{Tool, parse_tool_calls, render_tool_calls, render_tools_block};
 use super::chat::ChatMessage;
 use super::chat::ChatRole;
 
@@ -655,15 +655,24 @@ impl NativeModel {
         )?;
 
         #[cfg(feature = "reasoning")]
-        {
-            let (thinking, answer) = split_thinking(&raw);
-            let mut msg = ChatMessage::assistant(answer);
-            msg.reasoning = thinking;
-            Ok(msg)
-        }
-
+        let (thinking, answer) = split_thinking(&raw);
         #[cfg(not(feature = "reasoning"))]
-        Ok(ChatMessage::assistant(raw))
+        let answer = raw;
+
+        #[cfg(feature = "tools")]
+        let (answer, calls) = parse_tool_calls(&answer, tools);
+
+        #[allow(unused_mut)]
+        let mut msg = ChatMessage::assistant(answer);
+        #[cfg(feature = "reasoning")]
+        {
+            msg.reasoning = thinking;
+        }
+        #[cfg(feature = "tools")]
+        if !calls.is_empty() {
+            msg.tool_calls = Some(calls);
+        }
+        Ok(msg)
     }
 
     /// The system-prompt reasoning hint for the mode this model was loaded with.
@@ -1278,18 +1287,42 @@ impl NativeModel {
     ) -> Result<String> {
         let mut prompt = String::new();
 
-        // Serialize available tools as a JSON block in the system message.
+        // Qwen3.5 tool definitions (XML calling convention) go first in the system turn.
         #[cfg(feature = "tools")]
-        let tools_block = if !tools.is_empty() {
-            let tool_jsons: Vec<_> = tools.iter().map(|t: &Tool| t.to_json()).collect();
-            format!("\n\n# Tools\n\nYou may call one or more tools. Available tools:\n\n```json\n{}\n```",
-                serde_json::to_string_pretty(&tool_jsons)
-                    .map_err(|e| ErhLlmError::ConfigError(e.to_string()))?)
-        } else {
+        let tools_block = if tools.is_empty() {
             String::new()
+        } else {
+            neutralize_control_tokens(&render_tools_block(tools))
         };
+        #[cfg(not(feature = "tools"))]
+        let tools_block = String::new();
 
-        for msg in messages {
+        // Without a system message the tools still need a system turn of their own.
+        if !tools_block.is_empty() && messages.first().is_none_or(|m| m.role != ChatRole::System) {
+            prompt.push_str(&format!("<|im_start|>system\n{tools_block}<|im_end|>\n"));
+        }
+
+        // Assistant turns after the last user query carry their think block (Qwen3.5 template).
+        #[cfg(feature = "tools")]
+        let last_user = messages.iter().rposition(|m| m.role == ChatRole::User);
+
+        let mut i = 0;
+        while i < messages.len() {
+            let msg = &messages[i];
+
+            // Consecutive tool results share one `user` turn of `<tool_response>` blocks.
+            if msg.role == ChatRole::Tool {
+                prompt.push_str("<|im_start|>user");
+                while i < messages.len() && messages[i].role == ChatRole::Tool {
+                    prompt.push_str("\n<tool_response>\n");
+                    prompt.push_str(&neutralize_control_tokens(messages[i].content.trim()));
+                    prompt.push_str("\n</tool_response>");
+                    i += 1;
+                }
+                prompt.push_str("<|im_end|>\n");
+                continue;
+            }
+
             let role_str = match msg.role {
                 ChatRole::System => "system",
                 ChatRole::User => "user",
@@ -1298,10 +1331,16 @@ impl NativeModel {
             };
             let mut content = neutralize_control_tokens(&msg.content);
 
-            // Append reasoning hint and tool definitions to the first system message.
+            // Tool definitions precede the first system message's own text; the reasoning
+            // hint is appended to every system message.
             if msg.role == ChatRole::System {
-                #[cfg(feature = "tools")]
-                { content.push_str(&neutralize_control_tokens(&tools_block)); }
+                if i == 0 && !tools_block.is_empty() {
+                    content = if content.trim().is_empty() {
+                        tools_block.clone()
+                    } else {
+                        format!("{tools_block}\n\n{}", content.trim())
+                    };
+                }
 
                 if let Some(hint) = reasoning_hint {
                     content.push('\n');
@@ -1309,9 +1348,33 @@ impl NativeModel {
                 }
             }
 
+            // Re-render the assistant's earlier tool calls in the XML format it was trained on.
+            #[cfg(feature = "tools")]
+            if msg.role == ChatRole::Assistant {
+                if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                    let had_text = !content.trim().is_empty();
+                    if last_user.is_none_or(|u| i > u) {
+                        #[cfg(feature = "reasoning")]
+                        let reasoning = msg.reasoning.clone().unwrap_or_default();
+                        #[cfg(not(feature = "reasoning"))]
+                        let reasoning = String::new();
+                        content = format!(
+                            "<think>\n{}\n</think>\n\n{}",
+                            neutralize_control_tokens(reasoning.trim()),
+                            content.trim()
+                        );
+                    }
+                    if had_text {
+                        content.push_str("\n\n");
+                    }
+                    content.push_str(&neutralize_control_tokens(&render_tool_calls(calls)));
+                }
+            }
+
             prompt.push_str(&format!(
                 "<|im_start|>{role_str}\n{content}<|im_end|>\n"
             ));
+            i += 1;
         }
 
         // Final assistant turn marker to start generation.

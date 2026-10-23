@@ -165,3 +165,110 @@ mod tests {
         assert!(json["function"]["parameters"]["properties"]["array_param"].is_object());
     }
 }
+
+#[cfg(test)]
+mod qwen35_format_tests {
+    use crate::native::tool::{parse_tool_calls, render_tool_calls, render_tools_block, Tool, ToolCall};
+
+    fn search_tool() -> Tool {
+        Tool::new(
+            "search",
+            "Search things",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "exact": { "type": "boolean" },
+                    "filters": { "type": "object" },
+                    "note": { "type": ["string", "null"] }
+                }
+            }),
+        )
+    }
+
+    #[test]
+    fn tools_block_matches_template_shape() {
+        let block = render_tools_block(&[search_tool()]);
+        assert!(block.starts_with("# Tools\n\nYou have access to the following functions:\n\n<tools>\n{"));
+        assert!(block.contains("\n</tools>\n\nIf you choose to call a function ONLY reply"));
+        assert!(block.contains("<function=example_function_name>"));
+        assert!(block.ends_with("</IMPORTANT>"));
+        assert_eq!(block.matches("\"type\":\"function\"").count(), 1);
+    }
+
+    #[test]
+    fn parses_xml_call_with_typed_arguments() {
+        let raw = "Let me look.\n\n<tool_call>\n<function=search>\n<parameter=query>\nrust\nasync\n</parameter>\n\
+<parameter=limit>\n5\n</parameter>\n<parameter=exact>\ntrue\n</parameter>\n\
+<parameter=filters>\n{\"a\": 1}\n</parameter>\n<parameter=note>\n123\n</parameter>\n\
+</function>\n</tool_call>";
+        let (text, calls) = parse_tool_calls(raw, &[search_tool()]);
+        assert_eq!(text, "Let me look.");
+        assert_eq!(calls.len(), 1);
+        let c = &calls[0];
+        assert_eq!(c.id, "call_0");
+        assert_eq!(c.name, "search");
+        assert_eq!(c.arguments["query"], "rust\nasync");
+        assert_eq!(c.arguments["limit"], 5);
+        assert_eq!(c.arguments["exact"], true);
+        assert_eq!(c.arguments["filters"]["a"], 1);
+        assert_eq!(c.arguments["note"], "123");
+    }
+
+    #[test]
+    fn parses_multiple_calls_in_order() {
+        let raw = "<tool_call>\n<function=a>\n</function>\n</tool_call>\n<tool_call>\n<function=b>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>";
+        let (text, calls) = parse_tool_calls(raw, &[]);
+        assert!(text.is_empty());
+        assert_eq!(calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(calls[1].id, "call_1");
+        // No schema: plain scalars stay strings.
+        assert_eq!(calls[1].arguments["x"], "1");
+    }
+
+    #[test]
+    fn truncated_call_is_dropped() {
+        let raw = "ok <tool_call>\n<function=search>\n<parameter=query>\nrus";
+        let (text, calls) = parse_tool_calls(raw, &[search_tool()]);
+        assert_eq!(text, "ok");
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn json_body_fallback_is_supported() {
+        let raw = "<tool_call>\n{\"name\": \"search\", \"arguments\": {\"query\": \"x\"}}\n</tool_call>";
+        let (_, calls) = parse_tool_calls(raw, &[search_tool()]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_0");
+        assert_eq!(calls[0].arguments["query"], "x");
+    }
+
+    #[test]
+    fn plain_text_has_no_calls() {
+        let (text, calls) = parse_tool_calls("  just an answer ", &[search_tool()]);
+        assert_eq!(text, "just an answer");
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn render_then_parse_round_trips() {
+        let call = ToolCall {
+            id: "call_0".into(),
+            name: "search".into(),
+            arguments: serde_json::json!({
+                "query": "multi\nline",
+                "limit": 3,
+                "exact": false,
+                "filters": {"k": [1, 2]}
+            }),
+        };
+        let rendered = render_tool_calls(std::slice::from_ref(&call));
+        assert!(rendered.starts_with("<tool_call>\n<function=search>\n<parameter="));
+        assert!(rendered.ends_with("</function>\n</tool_call>"));
+        let (text, parsed) = parse_tool_calls(&rendered, &[search_tool()]);
+        assert!(text.is_empty());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].arguments, call.arguments);
+    }
+}
