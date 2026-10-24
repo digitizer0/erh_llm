@@ -664,29 +664,24 @@ impl Query {
                 session.push_user(&user_query);
                 // The cached model is shared across requests, so apply this query's
                 // own reasoning mode rather than the one it was first loaded with.
-                // Run the synchronous llama.cpp call on the blocking pool: it can
-                // take tens of seconds and must not occupy a runtime worker.
+                // `agent::chat` runs the synchronous llama.cpp call on the blocking
+                // pool and executes registered tools until the model answers in text.
                 let messages = session.messages().to_vec();
                 let reasoning = qwen_config.reasoning.clone();
                 let max_think = qwen_config.max_think_tokens;
-                let model_for_call = std::sync::Arc::clone(&model);
-                let cancel = Arc::clone(&self.cancel);
-                let sampling = self.sampling;
                 let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
-                let joined = tokio::task::spawn_blocking(move || {
-                    model_for_call.chat_with_reasoning_stoppable(
-                        &messages,
-                        #[cfg(feature = "tools")]
-                        &[],
-                        &reasoning,
-                        max_think,
-                        Some(&cancel),
-                        Some(&sampling),
-                    )
-                })
+                let response = crate::native::agent::chat(
+                    std::sync::Arc::clone(&model),
+                    messages,
+                    #[cfg(feature = "tools")] self.components.as_ref(),
+                    reasoning,
+                    max_think,
+                    Arc::clone(&self.cancel),
+                    self.sampling,
+                )
                 .await;
                 abandon.disarm();
-                let response = joined.map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
+                let response = response?;
                 *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
                 response.content
             }
@@ -774,24 +769,19 @@ impl Query {
                 let messages = session.messages().to_vec();
                 let reasoning = qwen_config.reasoning.clone();
                 let max_think = qwen_config.max_think_tokens;
-                let model_for_call = std::sync::Arc::clone(&model);
-                let cancel = Arc::clone(&self.cancel);
-                let sampling = self.sampling;
                 let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
-                let joined = tokio::task::spawn_blocking(move || {
-                    model_for_call.chat_with_reasoning_stoppable(
-                        &messages,
-                        #[cfg(feature = "tools")]
-                        &[],
-                        &reasoning,
-                        max_think,
-                        Some(&cancel),
-                        Some(&sampling),
-                    )
-                })
+                let response = crate::native::agent::chat(
+                    std::sync::Arc::clone(&model),
+                    messages,
+                    #[cfg(feature = "tools")] self.components.as_ref(),
+                    reasoning,
+                    max_think,
+                    Arc::clone(&self.cancel),
+                    self.sampling,
+                )
                 .await;
                 abandon.disarm();
-                let response = joined.map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
+                let response = response?;
                 *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
                 response.content
             }
@@ -863,10 +853,10 @@ impl Query {
                 }
                 session.push_user(&composed.user);
 
-                // Stream tokens incrementally via callback. The filter routes
-                // reasoning content to `__THINK__:`-prefixed chunks so clients get
-                // the same split the Ollama path produces.
-                let mut filter = crate::native::reasoning::ThinkStreamFilter::new();
+                // `agent::chat_stream` streams tokens incrementally via the callback,
+                // routing reasoning to `__THINK__:`-prefixed chunks (same split as the
+                // Ollama path), hiding `<tool_call>` markup and running registered tools
+                // between generation rounds.
 
                 // Admission gate: bounded, prioritized queue above the model's
                 // internal serialization. The granted turn lives for the whole
@@ -885,23 +875,20 @@ impl Query {
                 let multi_thread = tokio::runtime::Handle::try_current()
                     .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
                     .unwrap_or(false);
-                let mut run = || model.chat_stream_with_reasoning_stoppable(
-                    session.messages(),
-                    &mut |token| filter.push(&token, &mut *on_chunk),
-                    #[cfg(feature = "tools")] &[],
+                let response = crate::native::agent::chat_stream(
+                    std::sync::Arc::clone(&model),
+                    session.messages().to_vec(),
+                    #[cfg(feature = "tools")] self.components.as_ref(),
                     &qwen_config.reasoning,
                     qwen_config.max_think_tokens,
-                    Some(&self.cancel),
-                    Some(&self.sampling),
-                );
-                let response = if multi_thread {
-                    tokio::task::block_in_place(run)?
-                } else {
-                    run()?
-                };
-                filter.finish(&mut *on_chunk);
+                    &self.cancel,
+                    &self.sampling,
+                    multi_thread,
+                    on_chunk,
+                )
+                .await?;
                 *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
-                response
+                response.content
             }
             _ => {
                 // Fallback: non-streaming execute, emit as a single chunk

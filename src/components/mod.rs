@@ -102,6 +102,42 @@ impl ComponentRegistry {
         defs
     }
 
+    /// Returns every registered tool and resource as a native-backend [`crate::native::tool::Tool`].
+    ///
+    /// Registry tools take a single string input, so each is exposed with one required
+    /// `param` string parameter (the same schema as [`Self::get_tool_definitions`]).
+    ///
+    /// # Returns
+    /// One definition per tool/resource; empty when nothing is registered.
+    #[cfg(feature = "native")]
+    pub fn native_tools(&self) -> Vec<crate::native::tool::Tool> {
+        let params = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "param": { "type": "string", "description": "The input parameter for this tool." }
+            },
+            "required": ["param"]
+        });
+        let mut defs = Vec::new();
+        for component in &self.components {
+            for tool in &component.tools {
+                defs.push(crate::native::tool::Tool::new(
+                    tool.name.clone(),
+                    tool.description.clone(),
+                    params.clone(),
+                ));
+            }
+            for resource in &component.resources {
+                defs.push(crate::native::tool::Tool::new(
+                    resource.name.clone(),
+                    resource.description.clone(),
+                    params.clone(),
+                ));
+            }
+        }
+        defs
+    }
+
     /// Executes a tool or resource by name with the given JSON arguments.
     ///
     /// Extracts the first string value from the arguments object (or serialises the whole

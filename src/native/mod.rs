@@ -39,6 +39,7 @@
 //! | `reasoning`| ✅      | Thinking-token support (`<think>…</think>`) |
 //! | `native`   | ❌      | Link against the native llama.cpp library (requires llama.cpp installed) |
 
+pub mod agent;
 pub mod chat;
 pub mod model;
 pub mod generation_gate;

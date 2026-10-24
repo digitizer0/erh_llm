@@ -654,6 +654,28 @@ impl NativeModel {
             sampling,
         )?;
 
+        Ok(Self::assemble_message(
+            raw,
+            #[cfg(feature = "tools")]
+            tools,
+        ))
+    }
+
+    /// Turn raw generated text into an assistant message.
+    ///
+    /// Splits off the `<think>` block (with the `reasoning` feature) and extracts tool
+    /// calls from the answer (with the `tools` feature).
+    ///
+    /// # Arguments
+    /// * `raw`   – the complete generated text.
+    /// * `tools` – tools offered for this call, used to type parsed arguments.
+    ///
+    /// # Returns
+    /// The assistant message with `reasoning` and `tool_calls` filled in where present.
+    fn assemble_message(
+        raw: String,
+        #[cfg(feature = "tools")] tools: &[Tool],
+    ) -> ChatMessage {
         #[cfg(feature = "reasoning")]
         let (thinking, answer) = split_thinking(&raw);
         #[cfg(not(feature = "reasoning"))]
@@ -672,7 +694,7 @@ impl NativeModel {
         if !calls.is_empty() {
             msg.tool_calls = Some(calls);
         }
-        Ok(msg)
+        msg
     }
 
     /// The system-prompt reasoning hint for the mode this model was loaded with.
@@ -783,6 +805,37 @@ impl NativeModel {
         )
     }
 
+    /// Like [`Self::chat_stream_with_reasoning_stoppable`], but returns the whole assistant
+    /// message (answer text, reasoning and parsed tool calls) instead of just the text.
+    ///
+    /// Tokens are still streamed through `on_token` verbatim, including any `<tool_call>`
+    /// markup; callers that forward the stream to a client should filter it.
+    ///
+    /// # Errors
+    /// Returns `Err` if inference fails or `stop` is set.
+    #[cfg(feature = "reasoning")]
+    pub fn chat_stream_message_with_reasoning_stoppable(
+        &self,
+        messages: &[ChatMessage],
+        on_token: &mut dyn FnMut(String),
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning: &ReasoningMode,
+        max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
+    ) -> Result<ChatMessage> {
+        self.chat_stream_message_with_hint(
+            messages,
+            on_token,
+            #[cfg(feature = "tools")]
+            tools,
+            reasoning.system_hint(),
+            max_think_tokens,
+            stop,
+            sampling,
+        )
+    }
+
     /// Shared implementation of [`Self::chat_stream`] with an explicit reasoning hint.
     fn chat_stream_with_hint(
         &self,
@@ -794,6 +847,31 @@ impl NativeModel {
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
     ) -> Result<String> {
+        Ok(self
+            .chat_stream_message_with_hint(
+                messages,
+                on_token,
+                #[cfg(feature = "tools")]
+                tools,
+                reasoning_hint,
+                max_think_tokens,
+                stop,
+                sampling,
+            )?
+            .content)
+    }
+
+    /// Streaming core shared by the text and message variants.
+    fn chat_stream_message_with_hint(
+        &self,
+        messages: &[ChatMessage],
+        on_token: &mut dyn FnMut(String),
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
+        max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
+    ) -> Result<ChatMessage> {
         let raw = self.generate_raw_stream(
             messages,
             on_token,
@@ -805,16 +883,11 @@ impl NativeModel {
             sampling,
         )?;
 
-        #[cfg(feature = "reasoning")]
-        {
-            let (thinking, answer) = split_thinking(&raw);
-            let mut msg = ChatMessage::assistant(answer);
-            msg.reasoning = thinking;
-            Ok(msg.content)
-        }
-
-        #[cfg(not(feature = "reasoning"))]
-        Ok(raw)
+        Ok(Self::assemble_message(
+            raw,
+            #[cfg(feature = "tools")]
+            tools,
+        ))
     }
 
     /// Low-level token-by-token generation using the llama.cpp back-end.
