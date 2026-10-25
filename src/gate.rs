@@ -1,4 +1,4 @@
-//! Bounded, prioritized admission gate for native model generation.
+//! Bounded, prioritized admission gate - one per provider.
 //!
 //! All surfaces (web UI, Ollama facade, OpenAI `/v1`) reach the same shared
 //! `NativeModel` through `ModelCache`. llama.cpp generation is serialized by the
@@ -24,8 +24,28 @@
 //!
 //! The gate does not execute anything; callers acquire a turn, run the model
 //! call under the model's own `generation_lock` as before, then drop the
-//! waiter. One process-wide gate is installed via [`install_global_gate`] and
-//! shared by every [`Query`](crate::Query) native arm.
+//! waiter.
+//!
+//! # One gate per provider
+//!
+//! Every [`Query`](crate::Query) call is admitted through the gate of the
+//! provider it targets ([`provider_gate`]), and gates are fully independent:
+//! a saturated or rate-limited gate delays only its own provider.
+//!
+//! | Provider | Default limits |
+//! |---|---|
+//! | Native | one turn at a time, no rate limit (one local model) |
+//! | Ollama | 2 at a time, no rate limit (the server also queues) |
+//! | Mistral, Anthropic | 8 at a time, no rate limit (throttling is retried instead) |
+//!
+//! A gate can also enforce a real rate limit
+//! ([`GenerationGateConfig::requests_per_minute`] with a burst allowance) and a
+//! concurrency cap ([`GenerationGateConfig::max_concurrent`]). Install your own
+//! limits once at startup with [`install_provider_gate`] (or
+//! [`install_global_gate`] for Native).
+//!
+//! The gate is passive - it spawns no task - so it works across tokio
+//! runtimes and can hold streaming calls that borrow from their caller.
 
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +53,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::errors::{ErhLlmError, Result};
+use crate::rate::TokenBucket;
 
 /// Request priority: interactive traffic is served before batch work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,6 +138,13 @@ pub struct GenerationGateConfig {
     /// Maximum time a request waits for its turn before
     /// [`ErhLlmError::TimeoutError`].
     pub max_wait: Duration,
+    /// Maximum number of turns held at the same time (minimum 1).
+    pub max_concurrent: usize,
+    /// Sustained rate at which turns may be granted, per minute (`0` = unlimited).
+    pub requests_per_minute: u32,
+    /// How many turns may be granted back-to-back after an idle period when a
+    /// rate limit is set (minimum 1).
+    pub burst_size: usize,
 }
 
 impl Default for GenerationGateConfig {
@@ -124,6 +152,9 @@ impl Default for GenerationGateConfig {
         Self {
             capacity: 8,
             max_wait: Duration::from_secs(120),
+            max_concurrent: 1,
+            requests_per_minute: 0,
+            burst_size: 10,
         }
     }
 }
@@ -146,6 +177,8 @@ struct GateState {
 pub struct GenerationGate {
     state: Mutex<GateState>,
     config: GenerationGateConfig,
+    /// Rate limiter for grants; unlimited when `requests_per_minute` is 0.
+    bucket: TokenBucket,
 }
 
 impl GenerationGate {
@@ -154,10 +187,17 @@ impl GenerationGate {
     /// # Parameters
     /// * `config` – capacity and max wait configuration.
     pub fn new(config: GenerationGateConfig) -> Self {
+        let bucket = TokenBucket::new(config.requests_per_minute, config.burst_size);
         Self {
             state: Mutex::new(GateState::default()),
             config,
+            bucket,
         }
+    }
+
+    /// The most turns that may be held at once.
+    fn max_concurrent(&self) -> usize {
+        self.config.max_concurrent.max(1)
     }
 
     /// The gate's configuration.
@@ -181,23 +221,25 @@ impl GenerationGate {
         }
     }
 
-    /// Grants the freed turn to the next live waiter, skipping stopped ones.
-    /// Only grants while no turn is held: generation is serialized, so a
-    /// waiter timing out or being cancelled must not admit a second holder.
-    fn grant_next(state: &mut GateState) {
-        if state.in_flight > 0 {
-            return;
-        }
-        while let Some(top) = state.heap.peek() {
-            if top.shared.is_stopped() {
+    /// Grants turns to the best live waiters, skipping stopped ones.
+    ///
+    /// A turn is granted only while fewer than `max_concurrent` are held (so a
+    /// waiter timing out or being cancelled can never admit an extra holder)
+    /// and, when a rate limit is set, only if the token bucket has a token.
+    /// With no token the waiters stay queued; each waiting future re-runs this
+    /// when the next token is due, so no background task is needed.
+    fn grant_next(&self, state: &mut GateState) {
+        while state.in_flight < self.max_concurrent() {
+            while state.heap.peek().is_some_and(|top| top.shared.is_stopped()) {
                 state.heap.pop();
-                continue;
+            }
+            if state.heap.is_empty() || !self.bucket.try_take().is_zero() {
+                return;
             }
             let Some(w) = state.heap.pop() else { return };
             w.shared.granted.store(true, Ordering::Release);
             state.in_flight += 1;
             w.shared.notify.notify_one();
-            return;
         }
     }
 
@@ -265,7 +307,7 @@ impl GenerationGate {
                     state.in_flight = state.in_flight.saturating_sub(1);
                 }
                 GenerationGate::reap_stopped(&mut state);
-                GenerationGate::grant_next(&mut state);
+                self.gate.grant_next(&mut state);
             }
         }
         let mut guard = None;
@@ -277,8 +319,11 @@ impl GenerationGate {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             Self::reap_stopped(&mut state);
 
-            if state.in_flight == 0 && state.heap.is_empty() {
-                // Fast path: nothing running or queued — take the turn now.
+            if state.in_flight < self.max_concurrent()
+                && state.heap.is_empty()
+                && self.bucket.try_take().is_zero()
+            {
+                // Fast path: a free slot, nobody ahead and a rate token — go now.
                 shared.granted.store(true, Ordering::Release);
                 state.in_flight += 1;
                 return Ok(GenerationWaiter {
@@ -309,6 +354,26 @@ impl GenerationGate {
         let deadline = Instant::now() + self.config.max_wait;
         let mut guard = guard.expect("queued request must have a guard");
         loop {
+            // Whenever a waiter wakes (release, rate token due, timeout) it also
+            // drives the grants, so a token becoming available needs no timer task.
+            let rate_wait = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                Self::reap_stopped(&mut state);
+                self.grant_next(&mut state);
+                if !shared.granted.load(Ordering::Acquire)
+                    && state.in_flight < self.max_concurrent()
+                {
+                    // A slot is free but no token: wake when the next is due.
+                    // Zero means unlimited (or a token is ready), so no timed wake.
+                    let due = self.bucket.wait_time();
+                    (!due.is_zero()).then(|| due.max(Duration::from_millis(1)))
+                } else {
+                    None
+                }
+            };
             {
                 let _state = self
                     .state
@@ -342,13 +407,14 @@ impl GenerationGate {
                     });
                 }
                 Self::reap_stopped(&mut state);
-                Self::grant_next(&mut state);
+                self.grant_next(&mut state);
                 return Err(ErhLlmError::TimeoutError(
                     "timed out waiting for a generation slot".to_string(),
                 ));
             }
             let notified = shared.notify.notified();
-            let _ = tokio::time::timeout(remaining, notified).await;
+            let nap = rate_wait.map_or(remaining, |w| w.min(remaining));
+            let _ = tokio::time::timeout(nap, notified).await;
         }
     }
 
@@ -367,7 +433,7 @@ impl GenerationGate {
         Self::reap_stopped(&mut state);
         // A request is admitted if it would run immediately or fit in the
         // waiting room.
-        state.in_flight == 0 || state.heap.len() < self.config.capacity
+        state.in_flight < self.max_concurrent() || state.heap.len() < self.config.capacity
     }
 
     /// Releases a held turn and wakes the next waiter.
@@ -378,7 +444,7 @@ impl GenerationGate {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.in_flight = state.in_flight.saturating_sub(1);
         Self::reap_stopped(&mut state);
-        Self::grant_next(&mut state);
+        self.grant_next(&mut state);
     }
 }
 
@@ -419,30 +485,117 @@ impl Drop for GenerationWaiter {
     }
 }
 
-/// Process-wide gate shared by every `Query` native arm.
-static GLOBAL_GATE: OnceLock<Arc<GenerationGate>> = OnceLock::new();
+/// The providers [`Query`](crate::Query) can talk to. Each has its own gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Provider {
+    /// The local llama.cpp model: one turn at a time.
+    Native,
+    /// An Ollama server.
+    Ollama,
+    /// The Mistral cloud API.
+    Mistral,
+    /// The Anthropic cloud API.
+    Anthropic,
+}
 
-/// Installs the process-wide generation gate.
+impl Provider {
+    /// Every provider, in a stable order.
+    pub const ALL: [Provider; 4] = [
+        Provider::Native,
+        Provider::Ollama,
+        Provider::Mistral,
+        Provider::Anthropic,
+    ];
+
+    /// Lower-case provider name (`"native"`, `"ollama"`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Native => "native",
+            Provider::Ollama => "ollama",
+            Provider::Mistral => "mistral",
+            Provider::Anthropic => "anthropic",
+        }
+    }
+
+    /// The limits a provider's gate uses unless [`install_provider_gate`] sets
+    /// others: Native one turn at a time; Ollama two at a time (its server
+    /// queues the rest); the cloud APIs eight at a time with no client-side
+    /// rate limit (throttled calls are retried by the provider client instead).
+    pub fn default_gate_config(self) -> GenerationGateConfig {
+        match self {
+            Provider::Native => GenerationGateConfig::default(),
+            Provider::Ollama => GenerationGateConfig {
+                capacity: 64,
+                max_wait: Duration::from_secs(300),
+                max_concurrent: 2,
+                ..GenerationGateConfig::default()
+            },
+            Provider::Mistral | Provider::Anthropic => GenerationGateConfig {
+                capacity: 64,
+                max_wait: Duration::from_secs(120),
+                max_concurrent: 8,
+                ..GenerationGateConfig::default()
+            },
+        }
+    }
+
+    /// The process-wide slot holding this provider's gate.
+    fn slot(self) -> &'static OnceLock<Arc<GenerationGate>> {
+        static NATIVE: OnceLock<Arc<GenerationGate>> = OnceLock::new();
+        static OLLAMA: OnceLock<Arc<GenerationGate>> = OnceLock::new();
+        static MISTRAL: OnceLock<Arc<GenerationGate>> = OnceLock::new();
+        static ANTHROPIC: OnceLock<Arc<GenerationGate>> = OnceLock::new();
+        match self {
+            Provider::Native => &NATIVE,
+            Provider::Ollama => &OLLAMA,
+            Provider::Mistral => &MISTRAL,
+            Provider::Anthropic => &ANTHROPIC,
+        }
+    }
+}
+
+/// Installs the process-wide gate for one provider.
 ///
 /// Call once at startup, before the first query. If a gate is already
-/// installed (or was auto-created by [`global_gate`]), the existing one is
-/// kept and an error is returned — the gate must not change mid-flight
+/// installed (or was created on first use by [`provider_gate`]), the existing
+/// one is kept and an error is returned - the gate must not change mid-flight
 /// because queued waiters would no longer share state with new requests.
 ///
 /// # Parameters
-/// * `gate` – the gate to install.
-pub fn install_global_gate(gate: GenerationGate) -> std::result::Result<(), ErhLlmError> {
-    GLOBAL_GATE
-        .set(Arc::new(gate))
-        .map_err(|_| ErhLlmError::ConfigError("generation gate already installed".to_string()))
+/// * `provider` - the provider whose gate to set.
+/// * `gate` - the gate to install.
+pub fn install_provider_gate(
+    provider: Provider,
+    gate: GenerationGate,
+) -> std::result::Result<(), ErhLlmError> {
+    provider.slot().set(Arc::new(gate)).map_err(|_| {
+        ErhLlmError::ConfigError(format!("{} gate already installed", provider.name()))
+    })
 }
 
-/// Returns the process-wide generation gate, creating a default-configured one
-/// on first use if [`install_global_gate`] was never called.
-pub fn global_gate() -> Arc<GenerationGate> {
-    GLOBAL_GATE
-        .get_or_init(|| Arc::new(GenerationGate::new(GenerationGateConfig::default())))
+/// Returns the process-wide gate of `provider`, creating one with
+/// [`Provider::default_gate_config`] on first use.
+pub fn provider_gate(provider: Provider) -> Arc<GenerationGate> {
+    provider
+        .slot()
+        .get_or_init(|| Arc::new(GenerationGate::new(provider.default_gate_config())))
         .clone()
+}
+
+/// Installs the process-wide gate for the native provider.
+///
+/// Same as [`install_provider_gate`] with [`Provider::Native`].
+///
+/// # Parameters
+/// * `gate` - the gate to install.
+pub fn install_global_gate(gate: GenerationGate) -> std::result::Result<(), ErhLlmError> {
+    install_provider_gate(Provider::Native, gate)
+}
+
+/// Returns the native provider's gate, creating a default-configured one on
+/// first use if [`install_global_gate`] was never called.
+pub fn global_gate() -> Arc<GenerationGate> {
+    provider_gate(Provider::Native)
 }
 
 #[cfg(test)]
@@ -452,7 +605,7 @@ mod tests {
     use std::time::Duration;
 
     fn gate(capacity: usize, max_wait: Duration) -> Arc<GenerationGate> {
-        Arc::new(GenerationGate::new(GenerationGateConfig { capacity, max_wait }))
+        Arc::new(GenerationGate::new(GenerationGateConfig { capacity, max_wait, ..Default::default() }))
     }
 
     /// With no contention, acquire grants immediately.
@@ -654,5 +807,206 @@ mod tests {
         let w = g.acquire_with_stop(Priority::Interactive, Arc::clone(&flag)).await.expect("grant");
         drop(w);
         assert!(!flag.load(Ordering::Acquire));
+    }
+
+    // ── concurrency cap, rate limit, per-provider registry ───────────────────
+
+    /// A gate allowing `max_concurrent` turns and `rpm` grants per minute.
+    fn limited(max_concurrent: usize, rpm: u32, burst: usize) -> Arc<GenerationGate> {
+        Arc::new(GenerationGate::new(GenerationGateConfig {
+            capacity: 32,
+            max_wait: Duration::from_secs(10),
+            max_concurrent,
+            requests_per_minute: rpm,
+            burst_size: burst,
+        }))
+    }
+
+    /// `max_concurrent` turns run together; the next one waits for a release.
+    #[tokio::test]
+    async fn concurrency_cap_admits_n_holders() {
+        let g = limited(3, 0, 1);
+        let a = g.acquire(Priority::Interactive).await.unwrap();
+        let _b = g.acquire(Priority::Interactive).await.unwrap();
+        let _c = g.acquire(Priority::Interactive).await.unwrap();
+
+        let g2 = Arc::clone(&g);
+        let fourth = tokio::spawn(async move { g2.acquire(Priority::Interactive).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!fourth.is_finished(), "a fourth turn must wait while three are held");
+
+        drop(a);
+        tokio::time::timeout(Duration::from_secs(2), fourth)
+            .await
+            .expect("fourth never granted after a release")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A freed slot goes to the highest-priority waiter even with several slots.
+    #[tokio::test]
+    async fn priority_still_orders_waiters_with_several_slots() {
+        let g = limited(2, 0, 1);
+        let a = g.acquire(Priority::Interactive).await.unwrap();
+        let _b = g.acquire(Priority::Interactive).await.unwrap();
+
+        let order = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+        let mut tasks = Vec::new();
+        for (name, prio) in [("batch", Priority::Batch), ("interactive", Priority::Interactive)] {
+            let (g, order) = (Arc::clone(&g), Arc::clone(&order));
+            tasks.push(tokio::spawn(async move {
+                let turn = g.acquire(prio).await.unwrap();
+                order.lock().unwrap().push(name);
+                drop(turn);
+            }));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        drop(a); // one slot frees: interactive must take it before batch
+        for t in tasks {
+            tokio::time::timeout(Duration::from_secs(2), t).await.unwrap().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["interactive", "batch"]);
+    }
+
+    /// Past the burst, grants are spaced by the rate limit even with free slots.
+    #[tokio::test]
+    async fn rate_limit_spaces_out_grants() {
+        // 600 rpm = one grant per 100 ms, burst 1, plenty of concurrency.
+        let g = limited(10, 600, 1);
+        let started = Instant::now();
+        let mut times = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(g.acquire(Priority::Interactive).await.unwrap());
+            times.push(started.elapsed());
+        }
+        let total = started.elapsed();
+        assert!(total >= Duration::from_millis(270), "4 grants at 600 rpm took only {total:?}");
+        assert!(total < Duration::from_millis(900), "rate limit far too slow: {total:?}");
+        for pair in times.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_millis(80), "grants too close: {times:?}");
+        }
+    }
+
+    /// Waiters queued together are released one token at a time - nothing but the
+    /// waiting futures themselves drives the refill (the gate has no timer task).
+    #[tokio::test]
+    async fn rate_limit_releases_queued_waiters_one_token_at_a_time() {
+        let g = limited(10, 600, 1);
+        let started = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let g = Arc::clone(&g);
+            tasks.push(tokio::spawn(async move {
+                let turn = g.acquire(Priority::Interactive).await.unwrap();
+                let at = started.elapsed();
+                drop(turn);
+                at
+            }));
+        }
+        let mut times = Vec::new();
+        for t in tasks {
+            times.push(tokio::time::timeout(Duration::from_secs(5), t).await.unwrap().unwrap());
+        }
+        times.sort();
+        assert!(times[3] >= Duration::from_millis(270), "{times:?}");
+        for pair in times.windows(2).skip(1) {
+            assert!(pair[1] - pair[0] >= Duration::from_millis(70), "grants too close: {times:?}");
+        }
+    }
+
+    /// An idle gate allows a burst back-to-back, then limits.
+    #[tokio::test]
+    async fn burst_goes_through_immediately() {
+        let g = limited(10, 60, 3); // 1 token per second after the burst
+        let started = Instant::now();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(g.acquire(Priority::Interactive).await.unwrap());
+        }
+        assert!(started.elapsed() < Duration::from_millis(100), "burst was throttled");
+
+        let g2 = Arc::clone(&g);
+        let fourth = tokio::spawn(async move { g2.acquire(Priority::Interactive).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!fourth.is_finished(), "the fourth must wait for a token");
+        fourth.abort();
+    }
+
+    /// A rate-limited wait still honours `max_wait`.
+    #[tokio::test]
+    async fn rate_limited_wait_times_out() {
+        let g = Arc::new(GenerationGate::new(GenerationGateConfig {
+            capacity: 4,
+            max_wait: Duration::from_millis(200),
+            max_concurrent: 4,
+            requests_per_minute: 6, // one token per 10 s
+            burst_size: 1,
+        }));
+        let _first = g.acquire(Priority::Interactive).await.unwrap();
+        let err = g.acquire(Priority::Interactive).await.err().expect("must time out");
+        assert!(matches!(err, ErhLlmError::TimeoutError(_)), "{err:?}");
+    }
+
+    /// `has_capacity` reflects the concurrency cap.
+    #[tokio::test]
+    async fn has_capacity_follows_the_cap() {
+        let g = Arc::new(GenerationGate::new(GenerationGateConfig {
+            capacity: 1,
+            max_wait: Duration::from_secs(5),
+            max_concurrent: 2,
+            ..GenerationGateConfig::default()
+        }));
+        let _a = g.acquire(Priority::Interactive).await.unwrap();
+        assert!(g.has_capacity());
+        let _b = g.acquire(Priority::Interactive).await.unwrap();
+        assert!(g.has_capacity(), "one waiter still fits in the waiting room");
+        let g2 = Arc::clone(&g);
+        let _waiting = tokio::spawn(async move { g2.acquire(Priority::Interactive).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!g.has_capacity(), "slots and waiting room are both full");
+    }
+
+    /// Every provider has its own gate; Native's is the long-standing global gate.
+    #[test]
+    fn each_provider_has_its_own_gate() {
+        for (i, a) in Provider::ALL.iter().enumerate() {
+            for (j, b) in Provider::ALL.iter().enumerate() {
+                assert_eq!(
+                    i == j,
+                    Arc::ptr_eq(&provider_gate(*a), &provider_gate(*b)),
+                    "{} vs {}",
+                    a.name(),
+                    b.name()
+                );
+            }
+        }
+        assert!(Arc::ptr_eq(&global_gate(), &provider_gate(Provider::Native)));
+    }
+
+    /// Defaults: Native serial; Ollama 2; cloud 8; nobody rate limited by default.
+    #[test]
+    fn provider_default_limits() {
+        let cfg = |p: Provider| p.default_gate_config();
+        assert_eq!(cfg(Provider::Native).max_concurrent, 1);
+        assert_eq!(cfg(Provider::Ollama).max_concurrent, 2);
+        assert_eq!(cfg(Provider::Mistral).max_concurrent, 8);
+        assert_eq!(cfg(Provider::Anthropic).max_concurrent, 8);
+        for p in Provider::ALL {
+            assert_eq!(cfg(p).requests_per_minute, 0, "{} must not be rate limited by default", p.name());
+        }
+    }
+
+    /// A saturated gate delays only its own provider.
+    #[tokio::test]
+    async fn gates_are_independent() {
+        let slow = limited(1, 0, 1);
+        let other = limited(1, 0, 1);
+        let _held = slow.acquire(Priority::Interactive).await.unwrap();
+
+        // `slow` is occupied, `other` is untouched and grants at once.
+        let started = Instant::now();
+        let _turn = other.acquire(Priority::Interactive).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

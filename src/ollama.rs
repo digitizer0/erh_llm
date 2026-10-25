@@ -209,9 +209,7 @@ pub async fn ollama_chat_with_system(
     #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
 ) -> Result<String> {
     let options = build_options(base_options, model);
-    let mut messages = build_messages(history);
-    messages.push(Message { role: "system".to_string(), content: system, tool_calls: None });
-    messages.push(Message { role: "user".to_string(), content: user_query, tool_calls: None });
+    let messages = build_conversation(history, Some(system), user_query);
 
     #[cfg(feature = "tools")]
     let tools = components.map(build_tool_defs);
@@ -245,9 +243,7 @@ pub async fn ollama_stream_chat_with_system(
 
     let url = format!("{host}:{port}/api/chat");
     let options = build_options(base_options, model);
-    let mut messages = build_messages(history);
-    messages.push(Message { role: "system".to_string(), content: system, tool_calls: None });
-    messages.push(Message { role: "user".to_string(), content: user_query, tool_calls: None });
+    let messages = build_conversation(history, Some(system), user_query);
 
     let req = ChatRequest {
         model: model.model.clone(),
@@ -394,6 +390,22 @@ fn build_messages(history: Vec<ErhChatMessage>) -> Vec<Message> {
         out.push(Message { role: "assistant".to_string(), content: strip_think_tags(&msg.bot_response), tool_calls: None });
     }
     out
+}
+
+/// Builds the full message list for one request: the system prompt FIRST (when
+/// given), then the replayed history, then the new user turn.
+///
+/// The system prompt must lead the conversation: placed after the history it
+/// reads as a late instruction and weakens as the history grows.
+#[allow(dead_code)]
+fn build_conversation(history: Vec<ErhChatMessage>, system: Option<String>, user: String) -> Vec<Message> {
+    let mut messages = Vec::new();
+    if let Some(system) = system {
+        messages.push(Message { role: "system".to_string(), content: system, tool_calls: None });
+    }
+    messages.extend(build_messages(history));
+    messages.push(Message { role: "user".to_string(), content: user, tool_calls: None });
+    messages
 }
 
 #[cfg(feature = "tools")]
@@ -591,5 +603,76 @@ impl LlmProvider for OllamaProvider {
             &self.host, self.port, model, history, options, system, user_query, on_chunk,
             #[cfg(feature = "tools")] components,
         ).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(user: &str, bot: &str) -> ErhChatMessage {
+        ErhChatMessage {
+            user_message: user.into(),
+            bot_response: bot.into(),
+            ..Default::default()
+        }
+    }
+
+    fn roles_and_text(messages: &[Message]) -> Vec<(String, String)> {
+        messages.iter().map(|m| (m.role.clone(), m.content.clone())).collect()
+    }
+
+    /// The system prompt leads the conversation, ahead of any history.
+    #[test]
+    fn system_prompt_comes_first() {
+        let msgs = build_conversation(
+            vec![turn("q1", "a1"), turn("q2", "a2")],
+            Some("be terse".into()),
+            "q3".into(),
+        );
+        assert_eq!(
+            roles_and_text(&msgs),
+            [
+                ("system", "be terse"),
+                ("user", "q1"),
+                ("assistant", "a1"),
+                ("user", "q2"),
+                ("assistant", "a2"),
+                ("user", "q3"),
+            ]
+            .map(|(r, t)| (r.to_string(), t.to_string()))
+        );
+    }
+
+    /// Without a system prompt there is no system message at all.
+    #[test]
+    fn no_system_message_when_none_given() {
+        let msgs = build_conversation(vec![turn("q1", "a1")], None, "q2".into());
+        assert!(msgs.iter().all(|m| m.role != "system"));
+        assert_eq!(msgs.last().unwrap().content, "q2");
+    }
+
+    /// Long histories are trimmed to the most recent turns; the system prompt
+    /// is never trimmed away.
+    #[test]
+    fn long_history_is_trimmed_but_system_prompt_survives() {
+        let history: Vec<_> = (0..20).map(|i| turn(&format!("q{i}"), &format!("a{i}"))).collect();
+        let msgs = build_conversation(history, Some("rules".into()), "now".into());
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[0].content, "rules");
+        // system + 5 retained turns * 2 + the new user turn
+        assert_eq!(msgs.len(), 1 + MAX_HISTORY_TURNS * 2 + 1);
+        assert_eq!(msgs[1].content, format!("q{}", 20 - MAX_HISTORY_TURNS));
+    }
+
+    /// Reasoning scratchpads in stored answers are not replayed.
+    #[test]
+    fn think_blocks_are_stripped_from_replayed_answers() {
+        let msgs = build_conversation(
+            vec![turn("q", "<think>secret plan</think>visible answer")],
+            None,
+            "next".into(),
+        );
+        assert_eq!(msgs[1].content, "visible answer");
     }
 }

@@ -40,7 +40,7 @@ async fn mistral_rejects_bad_key() {
         other => panic!("provider: expected MistralError, got {other:?}"),
     }
 
-    let mut q = query_for(LLM::MistralAI("invalid-key".into()));
+    let mut q = query_for(LLM::MistralAI("invalid-key".into(), model(&mistral_model())));
     q.setup.prompt = "hi".into();
     let err = q.execute().await.expect_err("must fail");
     assert!(matches!(err, ErhLlmError::MistralError(_)), "query: {err:?}");

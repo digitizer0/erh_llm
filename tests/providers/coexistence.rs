@@ -18,7 +18,7 @@ fn all_four_backends_exist_in_one_build() {
     let all = [
         LLM::Native(MyLlamaCppConfig::new("/tmp/none.gguf")),
         LLM::Ollama("http://localhost".into(), 11434, model("m")),
-        LLM::MistralAI("key".into()),
+        LLM::MistralAI("key".into(), model("m")),
         LLM::Anthropic("key".into(), model("m")),
     ];
     for (i, a) in all.iter().enumerate() {

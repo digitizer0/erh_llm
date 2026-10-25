@@ -131,9 +131,8 @@ pub fn target(backend: Backend) -> Option<Target> {
             let key = env("MISTRAL_API_KEY")?;
             Some(Target {
                 backend,
-                llm: LLM::MistralAI(key),
-                // `Query` does not forward tools to Mistral (known gap).
-                tools: false,
+                llm: LLM::MistralAI(key, model(&mistral_model())),
+                tools: true,
             })
         }
         Backend::Anthropic => {

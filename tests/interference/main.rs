@@ -22,8 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use erh_llm::native::generation_gate::{
-    global_gate, install_global_gate, GenerationGate, GenerationGateConfig, Priority,
+use erh_llm::gate::{
+    global_gate, install_global_gate, provider_gate, GenerationGate, GenerationGateConfig, Priority,
+    Provider,
 };
 use erh_llm::{ChatMessage, ErhLlmError, MyLlamaCppConfig, LLM};
 use tokio::task::JoinSet;
@@ -42,6 +43,7 @@ fn init_gate() {
         let _ = install_global_gate(GenerationGate::new(GenerationGateConfig {
             capacity: 4,
             max_wait: Duration::from_secs(120),
+            ..GenerationGateConfig::default()
         }));
     });
 }
@@ -233,7 +235,7 @@ fn broken_suppliers() -> Vec<(&'static str, LLM, KindCheck)> {
     if !offline() {
         v.push((
             "mistral-bad-key",
-            LLM::MistralAI("invalid-key".into()),
+            LLM::MistralAI("invalid-key".into(), model(&mistral_model())),
             |e| matches!(e, ErhLlmError::MistralError(_)),
         ));
         v.push((
@@ -453,4 +455,60 @@ async fn cloud_burst_is_absorbed_and_isolated() {
         }
     }
     assert!(failed.is_empty(), "{} of the burst failed:\n{}", failed.len(), failed.join("\n"));
+}
+
+/// The admission-gate provider a backend's `Query` calls go through.
+fn gate_provider(backend: Backend) -> Provider {
+    match backend {
+        Backend::Native => Provider::Native,
+        Backend::Ollama => Provider::Ollama,
+        Backend::Mistral => Provider::Mistral,
+        Backend::Anthropic => Provider::Anthropic,
+    }
+}
+
+/// Saturating ONE provider's gate must reject only that provider's `Query`
+/// calls. Every other configured provider keeps answering, and the saturated
+/// one recovers as soon as its turns are released. Run for each provider in turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saturating_one_providers_gate_affects_only_that_provider() {
+    let _g = LOCK.lock().await;
+    init_gate();
+    let Some(targets) = at_least(2, configured(), "per-provider gates") else { return };
+
+    for victim in &targets {
+        let name = victim.backend.name();
+        let gate = provider_gate(gate_provider(victim.backend));
+
+        // Hold every slot, then fill the whole waiting room behind them.
+        let mut held = Vec::new();
+        for _ in 0..gate.config().max_concurrent.max(1) {
+            held.push(gate.acquire(Priority::Interactive).await.expect("gate should be free"));
+        }
+        let waiters: Vec<_> = (0..gate.config().capacity)
+            .map(|_| {
+                let g = Arc::clone(&gate);
+                tokio::spawn(async move { g.acquire(Priority::Interactive).await.map(|_| ()) })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // The saturated provider is turned away at once, with its own back-pressure error.
+        let err = ask(victim, "", vec![], PONG).await.expect_err("saturated provider must reject");
+        assert!(matches!(err, ErhLlmError::QueueFull), "{name}: expected QueueFull, got {err:?}");
+
+        // Everyone else is oblivious.
+        let others: Vec<Target> = targets.iter().filter(|t| t.backend != victim.backend).cloned().collect();
+        assert_all_pong(all_pong(&others).await, &format!("{name}'s gate saturated"));
+
+        // Release: the victim recovers.
+        drop(held);
+        for w in waiters {
+            let _ = w.await;
+        }
+        let out = ask(victim, "", vec![], PONG)
+            .await
+            .unwrap_or_else(|e| panic!("{name} did not recover after its gate drained: {e}"));
+        assert!(out.to_lowercase().contains("pong"), "{name} after recovery: {out:?}");
+    }
 }

@@ -1,8 +1,22 @@
 //! # erh_llm
 //!
 //! A unified abstraction layer for interacting with multiple LLM backends
-//! (Ollama, MistralAI) with support for chat history persistence, embeddings,
+//! (Native llama.cpp, Ollama, MistralAI and Anthropic - all usable in one build
+//! and one process) with support for chat history persistence, embeddings,
 //! optional tool/component registries, and query classification.
+//!
+//! # Admission and limits
+//!
+//! Every [`Query`] call is admitted through a per-supplier gate ([`gate`]):
+//! bounded waiting room, priority, concurrency cap and an optional rate limit.
+//! Suppliers never share a limiter, so a backlog on one cannot delay another.
+//! Mistral and Anthropic additionally retry throttled responses ([`retry`]).
+//! Set custom limits once at startup with [`gate::install_provider_gate`].
+//!
+//! # Cargo features
+//!
+//! `mistral` and `anthropic` are opt-in; `native` (via `intel-arc` or `cuda`) is
+//! required by the queue module.
 
 mod history;
 mod composer;
@@ -15,6 +29,8 @@ mod mistral;
 pub mod anthropic;
 pub mod errors;
 pub mod retry;
+pub(crate) mod rate;
+pub mod gate;
 #[cfg(feature="tools")]
 mod components;
 
@@ -150,8 +166,9 @@ impl ChatMessage {
 pub enum LLM {
     /// A locally hosted Ollama instance. Fields: `(host, port, model_config)`.
     Ollama(String, u16, ModelConfig),
-    /// The MistralAI cloud API. Contains the API key.
-    MistralAI(String),
+    /// The MistralAI cloud API. Fields: `(api_key, model_config)`. An empty
+    /// `model_config.model` selects `mistral-medium-latest`.
+    MistralAI(String, ModelConfig),
     /// The Anthropic Claude API. Contains the API key and model config.
     Anthropic(String, ModelConfig),
     /// A native llama-cpp model running locally (e.g. on Intel Arc via Vulkan).
@@ -254,10 +271,9 @@ pub struct Query {
     /// Model cache for native LLM models to avoid reloading models on every call.
     #[cfg(feature="native")]
     model_cache: Option<Arc<crate::native::model_cache::ModelCache>>,
-    /// Priority used when queueing for the native generation gate
+    /// Priority used when queueing for the provider's admission gate
     /// (interactive traffic is served before batch work).
-    #[cfg(feature="native")]
-    priority: crate::native::generation_gate::Priority,
+    priority: crate::gate::Priority,
     /// Stop flag for the in-flight native generation (set by
     /// [`Query::cancel`] or by the generation gate when the request is
     /// abandoned); polled between tokens by the generation loop.
@@ -390,19 +406,19 @@ impl Query {
         self
     }
 
-    /// Sets the priority this query's generation request uses when queueing
-    /// for the native generation gate.
+    /// Sets the priority this query's request uses when queueing for its
+    /// provider's admission gate (see [`gate::provider_gate`]).
     ///
     /// Interactive traffic (web UI chat, facade `/api/chat`, `/v1`) should use
     /// [`Priority::Interactive`] (the default); batch work (ingestion,
     /// harvesters, teacher runs) should use [`Priority::Batch`] so it yields
     /// to human turns.
     ///
-    /// Ignored for non-native backends.
-    #[cfg(feature="native")]
+    /// Applies to every provider: each has its own gate, so a batch job on one
+    /// provider never delays interactive traffic on another.
     pub fn with_priority(
         mut self,
-        priority: crate::native::generation_gate::Priority,
+        priority: crate::gate::Priority,
     ) -> Self {
         self.priority = priority;
         self
@@ -599,6 +615,34 @@ impl Query {
         Ok(resp)
     }
 
+    /// Admits this query through the gate of `provider`: waits (by priority,
+    /// then arrival order) for a free slot and a rate token, and fails with
+    /// [`ErhLlmError::QueueFull`] or [`ErhLlmError::TimeoutError`] when the
+    /// provider's waiting room is full or the wait is too long.
+    ///
+    /// The returned turn must be held for the whole provider call, including a
+    /// stream; dropping it frees the slot. Gates are per provider, so waiting
+    /// on one never delays another.
+    async fn admit(&self, provider: gate::Provider) -> Result<gate::GenerationWaiter> {
+        gate::provider_gate(provider).acquire(self.priority).await
+    }
+
+    /// Whether registered tools should be offered to a model with this config.
+    fn tools_requested(&self, model: &ModelConfig) -> bool {
+        #[cfg(feature = "tools")]
+        {
+            model.tool.unwrap_or(false)
+                && self.components.as_ref().is_some_and(|c| {
+                    c.components.iter().any(|x| !x.tools.is_empty() || !x.resources.is_empty())
+                })
+        }
+        #[cfg(not(feature = "tools"))]
+        {
+            let _ = model;
+            false
+        }
+    }
+
     /// Reads the conversation replay for this query.
     ///
     /// Returns the caller-injected turns ([`Query::with_history`]) when set,
@@ -622,15 +666,31 @@ impl Query {
         let resp = match &self.connection {
             LLM::Ollama(host, port, model) => {
                 let history = self.read_history()?;
+                // Admission: Ollama's own bounded, prioritized gate. Held until
+                // the response is complete.
+                let _turn = self.admit(gate::Provider::Ollama).await?;
                 ollama::ollama_chat_with_system(
                     host, *port, model, history, self.options.clone(),
                     system, user_query,
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
             }
+            #[cfg(feature = "mistral")]
+            LLM::MistralAI(api_key, model) => {
+                use crate::provider::LlmProvider;
+                let history = self.read_history()?;
+                let _turn = self.admit(gate::Provider::Mistral).await?;
+                mistral::MistralProvider::with_api_key(api_key.clone())
+                    .chat_with_system(
+                        model, history, mistral::MistralOptions::for_model(model),
+                        system, user_query,
+                        #[cfg(feature = "tools")] self.components.as_ref(),
+                    ).await?
+            }
             #[cfg(feature="anthropic")]
             LLM::Anthropic(api_key, model) => {
                 let history = self.read_history()?;
+                let _turn = self.admit(gate::Provider::Anthropic).await?;
                 anthropic::anthropic_chat_with_system(
                     api_key, model, history, system, user_query,
                     None,  // thinking_budget
@@ -654,7 +714,7 @@ impl Query {
                 // the caller (facades map them to 503); dropping the waiter on
                 // scope exit releases the turn and stops the generation.
                 // The gate shares this query's cancel flag.
-                let gate = crate::native::generation_gate::global_gate();
+                let gate = crate::gate::global_gate();
                 let _turn = gate
                     .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
                     .await?;
@@ -715,29 +775,27 @@ impl Query {
         let resp = match &self.connection {
             LLM::Ollama(host, port, model) => {
                 let history = self.read_history()?;
+                let _turn = self.admit(gate::Provider::Ollama).await?;
                 ollama::ollama_chat(
                     host, *port, model, history, self.options.clone(), text,
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
             }
             #[cfg(feature = "mistral")]
-            LLM::MistralAI(apikey) => {
+            LLM::MistralAI(api_key, model) => {
+                use crate::provider::LlmProvider;
                 let history = self.read_history()?;
-                let client = mistral::MistralClient::new(apikey);
-                let mut messages: Vec<mistral::Message> = history.iter().flat_map(|m| {
-                    [mistral::Message::user(&m.user_message), mistral::Message::assistant(&m.bot_response)]
-                }).collect();
-                messages.push(mistral::Message::user(&text));
-                let req = mistral::ChatRequest::new("mistral-medium-latest", messages);
-                let resp = client.chat(req).await
-                    .map_err(|e| ErhLlmError::MistralError(e.to_string()))?;
-                resp.first_content()
-                    .map(str::to_owned)
-                    .ok_or_else(|| ErhLlmError::MistralError("Empty response from Mistral".into()))?
+                let _turn = self.admit(gate::Provider::Mistral).await?;
+                mistral::MistralProvider::with_api_key(api_key.clone())
+                    .chat(
+                        model, history, mistral::MistralOptions::for_model(model), text,
+                        #[cfg(feature = "tools")] self.components.as_ref(),
+                    ).await?
             }
             #[cfg(feature="anthropic")]
             LLM::Anthropic(api_key, model) => {
                 let history = self.read_history()?;
+                let _turn = self.admit(gate::Provider::Anthropic).await?;
                 anthropic::anthropic_chat(
                     api_key, model, history, text,
                     None, // thinking_budget
@@ -758,7 +816,7 @@ impl Query {
                 // Admission gate (see the identical arm in send_raw_with_system).
                 // The gate shares this query's cancel flag: `Query::cancel` and
                 // gate-driven cancellation (dropped waiter) both stop the loop.
-                let gate = crate::native::generation_gate::global_gate();
+                let gate = crate::gate::global_gate();
                 let _turn = gate
                     .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
                     .await?;
@@ -830,8 +888,24 @@ impl Query {
 
         let history = self.read_history()?;
 
+        // The streaming paths of Ollama, Mistral and Anthropic do not run tools.
+        // When tools are registered and allowed, answer through the tool loop
+        // instead (one chunk) so a stream never silently ignores a tool.
+        let use_tool_loop = match &self.connection {
+            LLM::Ollama(_, _, m) | LLM::MistralAI(_, m) | LLM::Anthropic(_, m) => {
+                self.tools_requested(m)
+            }
+            _ => false,
+        };
+
         let resp = match &self.connection {
+            _ if use_tool_loop => {
+                let full = self.send_raw_with_system(composed.system, composed.user).await?;
+                on_chunk(full.clone());
+                full
+            }
             LLM::Ollama(host, port, model) => {
+                let _turn = self.admit(gate::Provider::Ollama).await?;
                 ollama::ollama_stream_chat_with_system(
                     host, *port, model, history,
                     self.options.clone(),
@@ -840,10 +914,23 @@ impl Query {
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
             }
+            #[cfg(feature = "mistral")]
+            LLM::MistralAI(api_key, model) => {
+                use crate::provider::LlmProvider;
+                let _turn = self.admit(gate::Provider::Mistral).await?;
+                mistral::MistralProvider::with_api_key(api_key.clone())
+                    .stream_chat_with_system(
+                        model, history, mistral::MistralOptions::for_model(model),
+                        composed.system, composed.user,
+                        on_chunk,
+                        #[cfg(feature = "tools")] self.components.as_ref(),
+                    ).await?
+            }
             #[cfg(feature = "anthropic")]
             LLM::Anthropic(api_key, model) => {
                 let provider = anthropic::AnthropicProvider::with_api_key(api_key.clone());
                 use crate::provider::LlmProvider;
+                let _turn = self.admit(gate::Provider::Anthropic).await?;
                 provider.stream_chat_with_system(
                     model, history,
                     anthropic::AnthropicOptions::default(),
@@ -877,7 +964,7 @@ impl Query {
                 // stream; dropping it on scope exit frees the slot for the next
                 // request and stops the generation loop. The gate shares this
                 // query's cancel flag, so `Query::cancel` stops the stream too.
-                let gate = crate::native::generation_gate::global_gate();
+                let gate = crate::gate::global_gate();
                 let _turn = gate
                     .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
                     .await?;

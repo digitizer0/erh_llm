@@ -42,7 +42,7 @@
 pub mod agent;
 pub mod chat;
 pub mod model;
-pub mod generation_gate;
+pub use crate::gate as generation_gate;
 #[cfg(feature = "reasoning")]
 pub mod reasoning;
 #[cfg(feature = "tools")]

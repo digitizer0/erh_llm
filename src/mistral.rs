@@ -427,6 +427,21 @@ pub struct MistralOptions {
     pub safe_prompt: bool,
 }
 
+impl MistralOptions {
+    /// Options carrying the generation settings of a [`ModelConfig`]
+    /// (currently its temperature).
+    pub fn for_model(model: &ModelConfig) -> Self {
+        Self {
+            temperature: model.temperature,
+            ..Self::default()
+        }
+    }
+}
+
+/// Upper bound on model <-> tool round trips for one request.
+#[cfg(feature = "tools")]
+const MAX_TOOL_ROUNDS: usize = 10;
+
 impl MistralProvider {
     /// Creates a provider from `config`, honouring `config.base_url`.
     pub fn new(config: MistralConfig) -> Self {
@@ -474,6 +489,100 @@ impl MistralProvider {
     fn model_id<'a>(&'a self, cfg: &'a ModelConfig) -> &'a str {
         if cfg.model.is_empty() { &self.default_model } else { &cfg.model }
     }
+
+    /// Builds a chat request for `messages` with the caller's options.
+    fn request(&self, model: &ModelConfig, messages: Vec<Message>, options: &MistralOptions) -> ChatRequest {
+        let mut req = ChatRequest::new(self.model_id(model), messages);
+        if let Some(t) = options.temperature { req = req.temperature(t); }
+        if let Some(n) = options.max_tokens  { req = req.max_tokens(n); }
+        if options.safe_prompt               { req = req.safe_prompt(); }
+        req
+    }
+
+    /// Runs a chat request to completion.
+    ///
+    /// When the model is allowed tools (`model.tool`) and a registry with
+    /// tools is supplied, tool calls are executed and their results fed back
+    /// until the model answers in text (at most [`MAX_TOOL_ROUNDS`] rounds).
+    async fn run_chat(
+        &self,
+        model: &ModelConfig,
+        mut messages: Vec<Message>,
+        options: &MistralOptions,
+        #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
+    ) -> Result<String> {
+        #[cfg(feature = "tools")]
+        let tools: Vec<Tool> = match components {
+            Some(c) if model.tool.unwrap_or(false) => mistral_tools(c),
+            _ => Vec::new(),
+        };
+
+        #[cfg(feature = "tools")]
+        for _ in 0..MAX_TOOL_ROUNDS {
+            let mut req = self.request(model, messages.clone(), options);
+            if !tools.is_empty() {
+                req = req.tools(tools.clone());
+            }
+            debug!("Mistral chat → model={} ({} messages)", req.model, messages.len());
+            let resp = self.client().chat(req).await
+                .map_err(|e| ErhLlmError::MistralError(e.to_string()))?;
+            let message = resp.choices.into_iter().next()
+                .ok_or_else(|| ErhLlmError::MistralError("Empty response from Mistral".into()))?
+                .message;
+
+            let calls = message.tool_calls.unwrap_or_default();
+            if calls.is_empty() || tools.is_empty() {
+                return message.content
+                    .ok_or_else(|| ErhLlmError::MistralError("Empty response from Mistral".into()));
+            }
+
+            // Echo the assistant turn that asked for the tools, then answer each call.
+            let mut asked = Message::assistant(message.content.unwrap_or_default());
+            asked.tool_calls = Some(calls.clone());
+            messages.push(asked);
+            for call in calls {
+                let args = call.function.parse_arguments()
+                    .unwrap_or_else(|_| serde_json::Value::String(call.function.arguments.clone()));
+                let result = match components {
+                    Some(c) => c.execute_tool(&call.function.name, args).await
+                        .unwrap_or_else(|| format!("Tool '{}' not found", call.function.name)),
+                    None => format!("Tool '{}' not found", call.function.name),
+                };
+                debug!("Mistral tool '{}' -> {} bytes", call.function.name, result.len());
+                messages.push(Message::tool_result(call.id.clone(), result));
+            }
+        }
+        #[cfg(feature = "tools")]
+        return Err(ErhLlmError::MistralError(format!(
+            "model still requesting tools after {MAX_TOOL_ROUNDS} rounds"
+        )));
+
+        #[cfg(not(feature = "tools"))]
+        {
+            let req = self.request(model, messages, options);
+            debug!("Mistral chat → model={}", req.model);
+            let resp = self.client().chat(req).await
+                .map_err(|e| ErhLlmError::MistralError(e.to_string()))?;
+            resp.first_content()
+                .map(str::to_owned)
+                .ok_or_else(|| ErhLlmError::MistralError("Empty response from Mistral".into()))
+        }
+    }
+}
+
+/// Converts a component registry into Mistral tool definitions.
+#[cfg(feature = "tools")]
+fn mistral_tools(components: &ComponentRegistry) -> Vec<Tool> {
+    components
+        .get_tool_definitions()
+        .into_iter()
+        .filter_map(|def| {
+            let name = def.get("name")?.as_str()?.to_string();
+            let description = def.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let parameters = def.get("parameters").cloned()?;
+            Some(Tool::function(name, description, parameters))
+        })
+        .collect()
 }
 
 #[async_trait::async_trait]
@@ -499,26 +608,17 @@ impl LlmProvider for MistralProvider {
         history: Vec<ErhChatMessage>,
         options: Self::Options,
         user_text: String,
-        #[cfg(feature = "tools")] _components: Option<&ComponentRegistry>,
+        #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
     ) -> Result<String> {
         let mut messages: Vec<Message> = history.iter().flat_map(|m| {
             [Message::user(&m.user_message), Message::assistant(&m.bot_response)]
         }).collect();
         messages.push(Message::user(&user_text));
 
-        let mut req = ChatRequest::new(self.model_id(model), messages);
-        if let Some(t) = options.temperature { req = req.temperature(t); }
-        if let Some(n) = options.max_tokens  { req = req.max_tokens(n); }
-        if options.safe_prompt               { req = req.safe_prompt(); }
-
-        debug!("Mistral chat → model={}", req.model);
-        let resp = self.client().chat(req).await
-            .map_err(|e| ErhLlmError::MistralError(e.to_string()))?;
-        debug!("Mistral response id={}", resp.id);
-
-        resp.first_content()
-            .map(str::to_owned)
-            .ok_or_else(|| ErhLlmError::MistralError("Empty response from Mistral".into()))
+        self.run_chat(
+            model, messages, &options,
+            #[cfg(feature = "tools")] components,
+        ).await
     }
 
     async fn chat_with_system(
@@ -528,7 +628,7 @@ impl LlmProvider for MistralProvider {
         options: Self::Options,
         system: String,
         user_query: String,
-        #[cfg(feature = "tools")] _components: Option<&ComponentRegistry>,
+        #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
     ) -> Result<String> {
         let mut messages = vec![Message::system(&system)];
         for m in &history {
@@ -537,18 +637,10 @@ impl LlmProvider for MistralProvider {
         }
         messages.push(Message::user(&user_query));
 
-        let mut req = ChatRequest::new(self.model_id(model), messages);
-        if let Some(t) = options.temperature { req = req.temperature(t); }
-        if let Some(n) = options.max_tokens  { req = req.max_tokens(n); }
-        if options.safe_prompt               { req = req.safe_prompt(); }
-
-        debug!("Mistral chat_with_system → model={}", req.model);
-        let resp = self.client().chat(req).await
-            .map_err(|e| ErhLlmError::MistralError(e.to_string()))?;
-
-        resp.first_content()
-            .map(str::to_owned)
-            .ok_or_else(|| ErhLlmError::MistralError("Empty response from Mistral".into()))
+        self.run_chat(
+            model, messages, &options,
+            #[cfg(feature = "tools")] components,
+        ).await
     }
 
     #[allow(clippy::too_many_arguments)]

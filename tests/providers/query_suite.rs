@@ -43,6 +43,7 @@ per_backend!(
     history_is_replayed,
     stream_matches_execute,
     tool_is_called,
+    stream_runs_registered_tools,
 );
 
 /// A plain prompt returns a non-empty, on-topic answer.
@@ -110,11 +111,8 @@ async fn stream_matches_execute(t: &Target) {
         ),
         _ => assert_eq!(seen.trim(), full.trim(), "{name}: chunks and result differ"),
     }
-    // Mistral has no streaming path in `Query` (single fallback chunk) - see
-    // provider_suite for its real streaming coverage.
-    if matches!(t.backend, Backend::Native | Backend::Ollama | Backend::Anthropic) {
-        assert!(chunks.len() > 1, "{name}: expected incremental chunks, got {chunks:?}");
-    }
+    // Every backend streams incrementally through `Query`.
+    assert!(chunks.len() > 1, "{name}: expected incremental chunks, got {chunks:?}");
 }
 
 /// The model calls a registered tool and uses its result.
@@ -123,6 +121,21 @@ async fn tool_is_called(t: &Target) {
         eprintln!("SKIPPED: {} does not do tool calling through Query", t.backend.name());
         return;
     }
+    let (registry, calls) = secret_code_registry();
+
+    let mut q = query(t);
+    q.components = Some(registry);
+    q.setup.prompt =
+        "Call the get_secret_code tool and tell me the code it returns.".into();
+    let out = q.execute().await.expect("execute failed");
+
+    let name = t.backend.name();
+    assert!(calls.load(Ordering::SeqCst) >= 1, "{name}: tool was never called");
+    assert!(out.contains("4417"), "{name}: tool result not used, got {out:?}");
+}
+
+/// A registry holding one tool, `get_secret_code`, plus a counter of its calls.
+fn secret_code_registry() -> (ComponentRegistry, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
     let tool = Tool::new(
@@ -143,14 +156,29 @@ async fn tool_is_called(t: &Target) {
         prompts: vec![],
         samplings: vec![],
     });
+    (registry, calls)
+}
 
+/// Streaming must not silently ignore registered tools: the model still calls
+/// them and the streamed text carries their result.
+async fn stream_runs_registered_tools(t: &Target) {
+    if !t.tools {
+        eprintln!("SKIPPED: {} does not do tool calling through Query", t.backend.name());
+        return;
+    }
+    let (registry, calls) = secret_code_registry();
     let mut q = query(t);
     q.components = Some(registry);
-    q.setup.prompt =
-        "Call the get_secret_code tool and tell me the code it returns.".into();
-    let out = q.execute().await.expect("execute failed");
+    q.setup.prompt = "Call the get_secret_code tool and tell me the code it returns.".into();
+
+    let mut chunks: Vec<String> = Vec::new();
+    let full = q
+        .stream_execute(&mut |c: String| chunks.push(c))
+        .await
+        .expect("stream_execute failed");
 
     let name = t.backend.name();
-    assert!(calls.load(Ordering::SeqCst) >= 1, "{name}: tool was never called");
-    assert!(out.contains("4417"), "{name}: tool result not used, got {out:?}");
+    assert!(calls.load(Ordering::SeqCst) >= 1, "{name}: streaming ignored the registered tool");
+    assert!(full.contains("4417"), "{name}: tool result missing from {full:?}");
+    assert!(visible(&chunks).contains("4417"), "{name}: tool result not in the streamed chunks");
 }
