@@ -13,11 +13,13 @@
 - **Testing Framework**: Comprehensive unit and integration tests for all components.
 - **Multi-Provider Chat**: Native (llama.cpp), Ollama, Mistral and Anthropic are all available in the same build and process (no feature excludes another).
 - **Live Provider Harness**: `scripts/test-providers.sh` runs one contract against all four real backends (see `TESTING.md`).
+- **Per-Provider Admission and Rate Limiting**: every `Query` call passes through its own supplier's gate (bounded waiting room, interactive-before-batch priority, concurrency cap, optional token-bucket rate limit), so a backlog on one supplier never delays another. Native is the only supplier with a one-at-a-time limit (one local model). See [`features/Operation Queueing System.md`](./features/Operation%20Queueing%20System.md).
+- **Retry on Throttling**: Mistral and Anthropic retry 429/503/529 with exponential backoff, jitter and `Retry-After` (`RetryPolicy`).
+- **Same Behaviour on Every Supplier**: system prompt first, tools, streaming and history replay work the same through `Query` for Native, Ollama, Mistral and Anthropic.
 
 ### Planned Enhancements
 Feature specifications are maintained in the [`features/`](./features) directory, covering:
 - **Embedding Providers**: Unified interface for Ollama, `llama-cpp`, Mistral, and Anthropic.
-- **Operation Queueing System**: Priority-based queueing, rate limiting, and resource management.
 - **Memory Backends**: Pluggable storage for chat history (in-memory, SQLite, MySQL).
 - **Enhanced Testing**: Performance benchmarks, edge case testing, and tool-call validation.
 - **Improved Documentation**: Provider-specific configuration guides and usage examples.
@@ -33,8 +35,6 @@ Feature specifications are maintained in the [`features/`](./features) directory
 
 ### Long-Term Goals
 - Implement feature specifications from the [`features/`](./features) directory:
-  - Priority-based operation queueing system for managing LLM queries, embeddings, and tool calls.
-  - Rate limiting and resource management for external API providers.
   - Memory backends for scalable chat history storage.
 - Add GPU acceleration support for local model inference.
 - Create a training dataset exporter for generating labeled interaction datasets.

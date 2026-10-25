@@ -410,8 +410,8 @@ impl Query {
     /// provider's admission gate (see [`gate::provider_gate`]).
     ///
     /// Interactive traffic (web UI chat, facade `/api/chat`, `/v1`) should use
-    /// [`Priority::Interactive`] (the default); batch work (ingestion,
-    /// harvesters, teacher runs) should use [`Priority::Batch`] so it yields
+    /// [`gate::Priority::Interactive`] (the default); batch work (ingestion,
+    /// harvesters, teacher runs) should use [`gate::Priority::Batch`] so it yields
     /// to human turns.
     ///
     /// Applies to every provider: each has its own gate, so a batch job on one

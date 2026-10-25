@@ -40,15 +40,17 @@ ERH_TEST_ANTHROPIC_MODEL=claude-haiku-4-5       # optional
 * `ERH_TEST_OFFLINE=1` skips the two tests that need internet but no key (bad-key 401 checks).
 * Tests are named `query_suite::<scenario>::<backend>`, `provider_suite::<backend>::<scenario>`, so `cargo test --test providers anthropic` runs one backend.
 * Assertions are deliberately lenient (answer *contains* a word, temperature 0) because real models are non-deterministic; a failure that reproduces is a real regression.
-* Known gap pinned by the harness: `Query` does not forward tools to Mistral and has no streaming path for it (single fallback chunk); real Mistral streaming is covered at the provider level.
 * The harness needs the opt-in `anthropic` and `mistral` features. `scripts/test-providers.sh` passes it and runs both binaries; a bare `cargo test` skips them (`required-features`). Without a feature, the matching `LLM::Anthropic` / `LLM::MistralAI` returns a `ConfigError` saying so.
 
 ### Rate limits, retries and queues
 
-* Each supplier has its **own** limiter; nothing is shared. Native serializes through the global generation gate (one GPU, one model) and is the only provider with its own queue type (`NativeQueue`: one request at a time, no rate limit, a thin wrapper over the same `RateLimitedQueue`); Ollama, Mistral and Anthropic all use the same `RateLimitedQueue`, one instance each (Ollama: no rate limit, 2 at a time, since its server also queues); Mistral and Anthropic answer 429/503/529 when throttled, so their clients retry **inside the provider** (`RetryPolicy`: 3 retries, 1 s doubling to 30 s, honours `Retry-After`; `with_retry(RetryPolicy::none())` disables it). Auth errors (401/403) are never retried.
-* `QueueManager` builds a separate queue per non-native provider (`ollama`, `mistral`, `anthropic`); override one with `ProviderQueueConfig::providers`.
-* Each external-API queue is a real **token bucket plus concurrency cap**: `rate_limit_rpm` is the sustained start rate (`0` = unlimited), `burst_size` how many may start back-to-back after idle, `max_concurrent` how many run at once (default 4). Waiting requests are served by priority, then arrival order; a full queue rejects with `QueueFull`; `shutdown()` answers waiting requests with `Cancelled`.
+Full description: [`features/Operation Queueing System.md`](features/Operation%20Queueing%20System.md). In short:
+
+* **Every `Query` call goes through its own supplier's gate** (`erh_llm::gate`): bounded waiting room (`QueueFull`), wait timeout (`TimeoutError`), interactive-before-batch priority, a concurrency cap and an optional token-bucket rate limit. Gates share nothing. Defaults: Native one turn at a time; Ollama 2; Mistral and Anthropic 8; no rate limit anywhere (set `requests_per_minute` with `install_provider_gate` to match your plan).
+* **Mistral and Anthropic retry throttling inside the provider** (`RetryPolicy`): 429/503/529, 3 retries, 1 s doubling to 30 s with jitter, honouring `Retry-After`. Auth errors are never retried. `with_retry(RetryPolicy::none())` disables it.
+* **`QueueManager` (operation-based callers) builds one `RateLimitedQueue` per non-native supplier** (`ollama`, `mistral`, `anthropic`) and one `NativeQueue` (a thin wrapper: one request at a time, no rate limit). Override one supplier with `ProviderQueueConfig::providers`. This module is independent of the gates.
 * `ERH_TEST_BURST=<n>` (e.g. `15`) enables `cloud_burst_is_absorbed_and_isolated`, which fires `n` concurrent requests at each cloud provider (real API calls) and checks they all succeed while Ollama is unaffected.
+
 ### No-interference tests (`tests/interference/`)
 
 A second binary proves one supplier never affects another. Suppliers share process-global state (the native generation gate, the native model cache, the runtime), so it is a separate binary, installs a capacity-1 gate, and runs its tests serially. Backends that are not configured are skipped as above.
@@ -60,6 +62,7 @@ A second binary proves one supplier never affects another. Suppliers share proce
 | `failing_suppliers_do_not_affect_working_ones` | 1 backend | Unreachable Ollama, bad Mistral/Anthropic keys and a missing GGUF, all in flight with working suppliers, fail with their own typed error and break nothing |
 | `context_and_history_do_not_leak_between_suppliers` | 2 backends | Concurrent per-supplier secrets/history never appear in another supplier's answer |
 | `cancelling_one_query_does_not_affect_others` | 1 backend | `Query::cancel` on one query leaves every other query (same or other supplier) untouched |
+| `saturating_one_providers_gate_affects_only_that_provider` | 2 backends | For each configured backend in turn: fill its gate completely; its own `Query` calls get `QueueFull` at once, every other backend keeps answering, and it recovers when drained |
 | `interleaved_reuse_keeps_answers_correct` | 2 backends | Reused `Query` objects interleaved across suppliers keep answering correctly |
 
 Run just this binary: `cargo test --features anthropic,mistral --test interference -- --test-threads=1`.

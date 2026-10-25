@@ -22,9 +22,10 @@
    - Pluggable storage for chat history, supporting in-memory, MySQL, and SQLite backends.
    - Future work to expand backend support and improve performance.
 
-5. **Operation Queueing System**:
-   - Priority-based queueing for LLM queries, embeddings, and tool calls (in development).
-   - Support for rate limiting, resource constraints, and load balancing.
+5. **Admission, Rate Limiting and Queues**:
+   - One admission gate per supplier (`erh_llm::gate`): bounded waiting room, priority, concurrency cap and optional token-bucket rate limit. Suppliers never share a limiter; only Native is limited to one turn at a time.
+   - Cloud suppliers retry throttled responses themselves (`RetryPolicy`).
+   - `queue` module (`QueueManager`, `RateLimitedQueue`, `NativeQueue`) for operation-based callers. See `features/Operation Queueing System.md`.
 
 6. **Infrastructure**:
    - Reproducible development environments using Nix flake and direnv.
@@ -66,21 +67,19 @@
   - Support for additional local backends (e.g., ONNX, TensorRT).
   - Model caching and reuse for improved performance.
 
-### Operation Queueing System
+### Admission, Rate Limiting and Queues
 - **Current State**:
-  - Core traits and data structures for queueable operations (`QueueableOperation`, `QueueStrategy`).
-  - Support for operation metadata, priority, and timeout management.
-  - Basic queue implementations (`ResourceLimitedQueue`, `RateLimitedQueue`).
+  - Per-supplier gates used by every `Query` call (`erh_llm::gate`), with defaults per supplier and `install_provider_gate` for custom limits.
+  - Token-bucket rate limiting and concurrency caps; interactive-before-batch priority; bounded waiting rooms (`QueueFull`) and wait timeouts.
+  - Retry with backoff for Mistral and Anthropic (`erh_llm::retry`).
+  - `queue` module: one `RateLimitedQueue` per non-native supplier plus `NativeQueue`, routed by `QueryRouter`.
 
 - **Ongoing Work**:
-  - Implementation of `QueryRouter` for routing operations to appropriate queues.
-  - Event handling system for tracking queue events (e.g., enqueued, started, completed).
-  - Integration with metrics collection for monitoring queue performance.
+  - Routing more callers through the gates (embeddings are not admitted yet).
 
 - **Future Directions**:
-  - Advanced queueing strategies (e.g., priority-based, fair scheduling).
-  - Distributed queueing for horizontal scaling.
-  - Dynamic rate limiting based on provider constraints.
+  - Limits shared across processes using one API key.
+  - Adapting rate limits to the provider's reported headroom.
 
 ### Infrastructure
 - **Current State**:

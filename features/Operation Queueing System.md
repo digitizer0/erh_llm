@@ -1,476 +1,150 @@
-# Feature: Operation Queueing System (erh-queue)
+# Admission, rate limiting and queues
 
-Task instruction for the agent implementing this feature. For durable project rules, follow `AGENTS.md` — this document is the spec for THIS feature only and can be deleted once the work lands. Document for implementing this feature is placed in `features/Operation Queueing System.md`.
+How `erh_llm` keeps its four suppliers (Native, Ollama, Mistral, Anthropic)
+from overloading themselves, each other, or the caller. Everything here is
+verified by the live harness described in `TESTING.md`.
 
-## Landed implementation (2026-10-21): the generation gate
+## The rule
 
-The parts of this spec that all surfaces actually needed shipped as
-[`crate::native::generation_gate`] (`src/native/generation_gate.rs`) — a
-bounded, prioritized admission gate for native (llama.cpp) generation — plus a
-`Query` integration layer. The older `queue` module (`ResourceLimitedQueue`,
-`NativeQueue`, `QueryRouter`) remains as library scaffolding but is **not wired
-into the chat paths**; the gate superseded it for the serving use case because
-generation is serialized by the model's internal `generation_lock` anyway, and
-what was missing was bounded, prioritized *admission*, not another executor.
+**Every supplier has its own limiter. Nothing is shared.** A backlog, a rate
+limit or a failure on one supplier never delays another. Only Native needs a
+different *kind* of limiter, because it is the only one bound to local hardware.
 
-What the gate provides (see the module docs for rationale):
+| Supplier | What limits it | Why |
+|---|---|---|
+| Native | One turn at a time (the model's own lock is behind it) | One local model, one KV cache in VRAM |
+| Ollama | 2 at a time by default; no rate limit | The Ollama server queues the rest itself |
+| Mistral | 8 at a time by default; no rate limit; retry on 429/503 | The API rejects over-limit calls instead of queueing |
+| Anthropic | 8 at a time by default; no rate limit; retry on 429/503/529 | Same |
 
-- **Bounded waiting room** — `GenerationGateConfig { capacity, max_wait }`
-  (default 8 / 120 s). Beyond capacity: `ErhLlmError::QueueFull`, which the
-  Ullabella facade maps to HTTP 503 (before a stream starts) or 500-family
-  status replies (non-stream).
-- **Priority** — `Priority::Interactive` (default) before `Priority::Batch`;
-  FIFO within a class. `Query::with_priority` sets it; batch callers
-  (harvesters, teacher runs) should opt down to `Priority::Batch`.
-- **Wait timeout** — `ErhLlmError::TimeoutError` after `max_wait`.
-- **Cancellation** — `Query::cancel()` / `Query::cancel_flag()` plus automatic
-  cancellation: a dropped acquire future or dropped granted turn marks the
-  request stopped, and the generation loops poll the flag between tokens and
-  abort with `ErhLlmError::Cancelled`. A disconnected client (send fails in
-  the chunk forwarder) cancels the generation instead of burning the token
-  budget while holding the gate.
-- **Process-wide gate** — `install_global_gate` (Ullabella calls it at startup
-  from `[llama_cpp.generation_queue]` in `config.toml`), `global_gate()` for
-  default-configured access.
+Defaults are deliberately permissive for the cloud suppliers (no client-side
+rate limit, because the right number depends on your plan). Set real limits
+with `install_provider_gate` (below).
 
-Also fixed as part of the same task: the non-stream native `Query` arms now run
-the synchronous llama.cpp call via `spawn_blocking` (previously it occupied a
-Tokio runtime worker for the whole generation); the streaming arm already used
-`block_in_place`.
+## Layer 1: admission gates (what `Query` uses)
 
-Coverage: `native::generation_gate::tests` (7 tests: fast-path grant, queue
-behind held turn, QueueFull, wait timeout, interactive-preempts-batch with
-FIFO tie-break, dropped-waiter slot reaping, release-on-drop).
+`erh_llm::gate` (`src/gate.rs`). Every `Query` call is admitted through the gate
+of the supplier it targets before any request is sent, and the permit is held
+for the whole call, including a stream.
 
-## Goal
-
-Implement a priority-based queueing system for managing LLM queries, embedding generation, and tool calls. The system must support configurable rate limits, resource constraints, and load balancing across multiple providers. Key objectives:
-
-- **Priority-Based Queueing**: Ensure high-priority operations (e.g., user-facing queries) are processed before low-priority ones (e.g., background tasks).
-- **Rate Limiting**: Enforce rate limits for external API providers to avoid hitting quotas or incurring excessive costs.
-- **Resource Management**: Limit concurrent operations to prevent resource exhaustion (e.g., GPU memory, CPU usage).
-- **Load Balancing**: Distribute operations across multiple providers or queues to optimize throughput and latency.
-- **Observability**: Provide metrics and logging for monitoring queue performance and diagnosing issues.
-- **Graceful Shutdown**: Ensure in-flight operations are completed or safely terminated during shutdown.
-
-## Hard Design Constraints
-
-1. **Modular Architecture**: The queueing system must be implemented as a standalone module with no direct dependencies on embedding providers or memory backends. Shared functionality should be abstracted into common traits or utilities.
-2. **Asynchronous Operations**: All queue operations must be non-blocking and support cancellation via `CancellationToken`.
-3. **Configurable**: Queue behavior (e.g., capacity, rate limits, priority) must be configurable via `config.toml` or environment variables. No hardcoded values.
-4. **Error Handling**: All queue operations must propagate errors using the `QueueError` enum, which should cover common failure modes (e.g., queue full, timeout, provider failure).
-5. **Thread Safety**: The queueing system must be thread-safe and support concurrent enqueue/dequeue operations.
-6. **Testing**: The system must include unit tests for core functionality and integration tests for queue-specific edge cases.
-
-## Core Traits and Types
-
-### `QueueableOperation` Trait
 ```rust
-pub trait QueueableOperation: Send + Sync {
-    /// The output type of the operation.
-    type Output: Send + 'static;
-    /// The error type of the operation.
-    type Error: Send + 'static + std::fmt::Debug;
+use erh_llm::gate::{install_provider_gate, GenerationGate, GenerationGateConfig, Provider};
 
-    /// Executes the operation.
-    async fn execute(&self) -> Result<Self::Output, Self::Error>;
-
-    /// Returns metadata about the operation (e.g., priority, timeout).
-    fn metadata(&self) -> OperationMetadata;
-
-    /// Returns whether the operation is an LLM query.
-    fn is_llm_query(&self) -> bool {
-        false
-    }
-
-    /// Returns the type of the operation (e.g., `LlmQuery`, `Embedding`, `ToolCall`).
-    fn operation_type(&self) -> OperationType;
-}
+// At startup, before the first query:
+install_provider_gate(Provider::Mistral, GenerationGate::new(GenerationGateConfig {
+    capacity: 64,                       // waiting room; beyond it: QueueFull
+    max_wait: std::time::Duration::from_secs(120), // then: TimeoutError
+    max_concurrent: 4,                  // calls running at once
+    requests_per_minute: 120,           // sustained start rate (0 = unlimited)
+    burst_size: 10,                     // may start back-to-back after idle
+}))?;
 ```
 
-### `OperationType` Enum
-```rust
-pub enum OperationType {
-    /// An LLM query (e.g., chat completion, text generation).
-    LlmQuery,
-    /// An embedding generation request.
-    Embedding,
-    /// A tool call (e.g., external API, function execution).
-    ToolCall,
-}
-```
+What a gate provides:
 
-### `OperationMetadata` Struct
-```rust
-pub struct OperationMetadata {
-    /// The priority of the operation (lower values = higher priority).
-    pub priority: u32,
-    /// The timeout for the operation in milliseconds.
-    pub timeout_ms: u64,
-    /// The provider to use for the operation (e.g., "ollama", "mistral").
-    pub provider: Option<String>,
-    /// Additional metadata for observability.
-    pub extra: HashMap<String, String>,
-}
-```
+- **Bounded waiting room** - at most `capacity` requests wait; the next caller
+  gets `ErhLlmError::QueueFull` immediately (Ullabella maps it to HTTP 503).
+- **Priority** - `Priority::Interactive` (default) is served before
+  `Priority::Batch`; first-in-first-out within a priority. Set it with
+  `Query::with_priority`; it applies to every supplier.
+- **Wait timeout** - `ErhLlmError::TimeoutError` after `max_wait`.
+- **Concurrency cap** - `max_concurrent` turns at once.
+- **Real rate limit** - a token bucket: `burst_size` calls may start together
+  after an idle period, then calls start at `requests_per_minute`. A started
+  call keeps its token for good; only the refill brings tokens back.
+- **Cancellation** - dropping the waiting future (client went away) frees the
+  slot. Native additionally honours `Query::cancel()` between tokens.
+- **Independence** - gates share nothing. A saturated Mistral gate rejects only
+  Mistral calls.
 
-### `QueueStrategy` Trait
-```rust
-pub trait QueueStrategy: Send + Sync {
-    /// Enqueues an operation for processing.
-    async fn enqueue(&self, operation: Box<dyn QueueableOperation>) -> Result<(), QueueError>;
+The gate is *passive*: it spawns no background task. Waiting futures drive the
+grants themselves (including waking when the next rate token is due), so it
+works across tokio runtimes and can hold calls that borrow from their caller,
+which a task-based queue cannot.
 
-    /// Processes the next operation in the queue.
-    async fn process_next(&self) -> Option<Result<Box<dyn Any + Send>, QueueError>>;
+`install_global_gate` / `global_gate()` are the Native-gate shortcuts and
+`provider_gate(Provider::X)` fetches any gate. Install before the first query;
+a gate cannot change once requests are queued.
 
-    /// Returns statistics about the queue (e.g., size, processing rate).
-    fn stats(&self) -> QueueStats;
+## Layer 2: retry inside the cloud providers
 
-    /// Shuts down the queue, draining in-flight operations.
-    async fn shutdown(&self);
-}
-```
+`erh_llm::retry::RetryPolicy`. Mistral and Anthropic clients retry throttled
+responses themselves, so one supplier's throttling is handled inside that
+supplier:
 
-### `QueueError` Enum
-```rust
-pub enum QueueError {
-    /// The queue is full and cannot accept new operations.
-    QueueFull,
-    /// The operation timed out.
-    Timeout,
-    /// The operation was cancelled.
-    Cancelled,
-    /// The provider is unavailable (e.g., API unreachable, model not loaded).
-    ProviderUnavailable(String),
-    /// The operation failed (e.g., provider error, internal error).
-    OperationFailed(String),
-    /// An internal error occurred (e.g., queue corruption, resource exhaustion).
-    InternalError(String),
-}
-```
+- Retried: HTTP **429**, **503**, and **529** (Anthropic "overloaded").
+- Never retried: 400/401/403/404/500 or transport errors.
+- Default: 3 retries, waiting 1 s, 2 s, 4 s (capped at 30 s) with jitter;
+  a server `Retry-After` wins (also capped).
+- Retries only happen before a response or stream has started, so partial
+  output is never replayed.
+- `MistralProvider::with_retry` / `AnthropicProvider::with_retry`; use
+  `RetryPolicy::none()` to disable.
 
-### `QueueStats` Struct
-```rust
-pub struct QueueStats {
-    /// The number of operations currently in the queue.
-    pub queue_size: usize,
-    /// The number of operations currently being processed.
-    pub in_flight: usize,
-    /// The total number of operations processed.
-    pub processed: usize,
-    /// The total number of operations that failed.
-    pub failed: usize,
-    /// The average processing time in milliseconds.
-    pub avg_processing_time_ms: f64,
-}
-```
+## What `Query` does per supplier
 
-## Queue Implementations
+| | Native | Ollama | Mistral | Anthropic |
+|---|---|---|---|---|
+| Admission gate | yes | yes | yes | yes |
+| System prompt | first message | first message | system message | system block |
+| Tools | yes | yes | yes | yes |
+| Streaming | yes | yes | yes | yes |
+| Retry on throttle | - | - | yes | yes |
 
-### `ResourceLimitedQueue`
-- **Description**: A queue that limits the number of concurrent operations to prevent resource exhaustion (e.g., GPU memory, CPU usage).
-- **Configuration**:
-  ```toml
-  [queue.resource_limited]
-  capacity = 10  # Maximum number of concurrent operations
-  model_cache_ttl = 3600  # Time-to-live for cached models in seconds
-  ```
-- **Implementation Details**:
-  - Uses a `tokio::sync::Semaphore` to limit concurrent operations.
-  - Supports model caching for local providers (e.g., `llama-cpp`).
-  - Implements graceful shutdown using `CancellationToken`.
-- **Error Handling**:
-  - Returns `QueueError::QueueFull` if the queue is at capacity.
-  - Returns `QueueError::Timeout` if the operation times out.
+Native tool calling depends on the model; the harness exercises it when `ERH_TEST_NATIVE_TOOLS=1` is set.
 
-### `RateLimitedQueue`
-- **Description**: A queue that enforces rate limits for external API providers to avoid hitting quotas or incurring excessive costs.
-- **Configuration**:
-  ```toml
-  [queue.rate_limited]
-  requests_per_minute = 60  # Maximum requests per minute
-  burst_size = 10  # Maximum burst size
-  capacity = 100  # Maximum queue size
-  ```
-- **Implementation Details**:
-  - Uses a token bucket algorithm for rate limiting.
-  - Supports burstable requests within the configured limits.
-  - Implements graceful shutdown using `tokio::sync::Notify`.
-- **Error Handling**:
-  - Returns `QueueError::QueueFull` if the queue is at capacity.
-  - Returns `QueueError::Timeout` if the operation times out.
+Streaming with tools: the streaming paths of Ollama, Mistral and Anthropic do
+not run tools. When tools are registered and the model is allowed to use them
+(`ModelConfig::tool`), `stream_execute` answers through the tool loop and
+delivers the result as a single chunk, so a stream never silently ignores a
+tool. Native streams and runs tools together.
 
-### `PriorityQueue`
-- **Description**: A queue that processes operations based on their priority (lower values = higher priority).
-- **Configuration**:
-  ```toml
-  [queue.priority]
-  capacity = 100  # Maximum queue size
-  ```
-- **Implementation Details**:
-  - Uses a `BinaryHeap` to prioritize operations.
-  - Supports priority-based bypass for high-priority operations.
-  - Implements graceful shutdown using `CancellationToken`.
-- **Error Handling**:
-  - Returns `QueueError::QueueFull` if the queue is at capacity.
-  - Returns `QueueError::Timeout` if the operation times out.
+## Layer 3: the `queue` module (operation-based callers)
 
-## `QueryRouter` Implementation
+For callers that submit self-contained operations instead of calling `Query`
+(`QueueableOperation`, `QueueManager`). It is independent of the gates and is
+not used by `Query`.
 
-### `QueryRouter` Struct
-```rust
-pub struct QueryRouter {
-    /// Queue for native (local) operations.
-    native_queue: Box<dyn QueueStrategy>,
-    /// Queue for Ollama operations.
-    ollama_queue: Box<dyn QueueStrategy>,
-    /// Queues for external API providers (e.g., Mistral, Anthropic).
-    api_queues: HashMap<String, Box<dyn QueueStrategy>>,
-    /// Event handler for queue events (e.g., enqueued, started, completed).
-    event_handler: Box<dyn QueueEventHandler>,
-}
-```
+- `QueueManager` builds **one `RateLimitedQueue` per non-native supplier**
+  (`ollama`, `mistral`, `anthropic`) and one `NativeQueue`; `QueryRouter`
+  sends each operation to its supplier's queue (embeddings and priority-0
+  operations bypass queues).
+- `RateLimitedQueue`: token bucket + concurrency cap (`max_concurrent`),
+  priority then arrival order, hard `capacity` (`QueueFull`), per-operation
+  timeout, accurate `QueueStats`, and `shutdown()` that answers every waiting
+  request with `Cancelled`.
+- `NativeQueue`: a thin wrapper over the same queue with no rate limit and one
+  slot - the local model's constraint.
+- Configure with `ProviderQueueConfig`: `native`, `ollama`, `external_api`
+  (cloud default) and per-supplier overrides in `providers`
+  (`"ollama" | "mistral" | "anthropic"`; `enabled: false` bypasses that
+  supplier's queue only).
 
-### `QueueEventHandler` Trait
-```rust
-pub trait QueueEventHandler: Send + Sync {
-    /// Called when an operation is enqueued.
-    fn on_enqueued(&self, operation: &dyn QueueableOperation);
-    /// Called when an operation starts processing.
-    fn on_started(&self, operation: &dyn QueueableOperation);
-    /// Called when an operation completes successfully.
-    fn on_completed(&self, operation: &dyn QueueableOperation, output: &dyn Any);
-    /// Called when an operation fails.
-    fn on_failed(&self, operation: &dyn QueueableOperation, error: &QueueError);
-}
-```
+## Errors
 
-### Key Methods
-```rust
-impl QueryRouter {
-    /// Creates a new `QueryRouter` with the given queues and event handler.
-    pub fn new(
-        native_queue: Box<dyn QueueStrategy>,
-        ollama_queue: Box<dyn QueueStrategy>,
-        api_queues: HashMap<String, Box<dyn QueueStrategy>>,
-        event_handler: Box<dyn QueueEventHandler>,
-    ) -> Self;
+| Error | Meaning | Typical HTTP mapping |
+|---|---|---|
+| `QueueFull` | The supplier's waiting room is full | 503 |
+| `TimeoutError` | Waited longer than `max_wait` (or an operation timed out) | 504 |
+| `Cancelled` | Caller or shutdown cancelled the request | 410 |
+| `MistralError` / `AnthropicError` / `OllamaError` / `NativeError` | The supplier itself failed | 502 |
 
-    /// Routes an operation to the appropriate queue based on its metadata.
-    pub async fn route(&self, operation: Box<dyn QueueableOperation>) -> Result<(), QueueError>;
+## Known limitations
 
-    /// Shuts down all queues, draining in-flight operations.
-    pub async fn shutdown(&self);
-}
-```
+- Limits are per process. Several processes sharing one API key do not
+  coordinate.
+- `Query::cancel()` stops Native generation between tokens; for the other
+  suppliers it does not interrupt a call already in flight.
+- Cloud suppliers are not rate limited by default; set
+  `requests_per_minute` to match your plan.
+- Embeddings are not admitted through a gate.
 
-## `QueueManager` Implementation
+## Tests
 
-### `QueueManager` Struct
-```rust
-pub struct QueueManager {
-    /// The `QueryRouter` for routing operations to queues.
-    router: QueryRouter,
-    /// The event handler for queue events.
-    event_handler: Box<dyn QueueEventHandler>,
-    /// Configuration for the queue system.
-    config: QueueConfig,
-}
-```
-
-### `QueueConfig` Struct
-```rust
-pub struct QueueConfig {
-    /// Configuration for the native queue.
-    pub native: ProviderQueueConfig,
-    /// Configuration for the Ollama queue.
-    pub ollama: ProviderQueueConfig,
-    /// Configuration for external API queues.
-    pub api: HashMap<String, ProviderQueueConfig>,
-    /// Default timeout for operations in milliseconds.
-    pub default_timeout_ms: u64,
-}
-```
-
-### `ProviderQueueConfig` Enum
-```rust
-pub enum ProviderQueueConfig {
-    /// Configuration for a native (local) queue.
-    Native {
-        enabled: bool,
-        capacity: usize,
-        model_cache_ttl: u64,
-    },
-    /// Configuration for an Ollama queue.
-    Ollama {
-        enabled: bool,
-        capacity: usize,
-        enable_priority: bool,
-    },
-    /// Configuration for an external API queue.
-    ExternalApi {
-        enabled: bool,
-        rate_limit_rpm: u32,
-        burst_size: u32,
-        capacity: usize,
-    },
-    /// Configuration for an embedding queue.
-    Embedding {
-        enabled: bool,
-        capacity: usize,
-    },
-}
-```
-
-### Key Methods
-```rust
-impl QueueManager {
-    /// Creates a new `QueueManager` with the given configuration.
-    pub fn new(config: QueueConfig) -> Result<Self, QueueError>;
-
-    /// Executes an operation using the queue system.
-    pub async fn execute<O: QueueableOperation>(&self, operation: O) -> Result<O::Output, QueueError>;
-
-    /// Shuts down the queue system, draining in-flight operations.
-    pub async fn shutdown(&self);
-}
-```
-
-## Configuration
-
-### `config.toml` Example
-```toml
-[queue]
-default_timeout_ms = 30000  # 30 seconds
-
-[queue.native]
-enabled = true
-capacity = 10
-model_cache_ttl = 3600  # 1 hour
-
-[queue.ollama]
-enabled = true
-capacity = 20
-enable_priority = true
-
-[queue.api.mistral]
-enabled = true
-rate_limit_rpm = 60
-burst_size = 10
-capacity = 100
-
-[queue.api.anthropic]
-enabled = true
-rate_limit_rpm = 30
-burst_size = 5
-capacity = 50
-
-[queue.embedding]
-enabled = true
-capacity = 10
-```
-
-## Error Handling and Retry Logic
-
-### Retry Policy
-- **Max Retries**: 3 (configurable).
-- **Backoff Strategy**: Exponential backoff with jitter.
-- **Retryable Errors**: `QueueError::Timeout`, `QueueError::ProviderUnavailable`, `QueueError::OperationFailed` (transient errors).
-
-### Example Retry Logic
-```rust
-pub async fn with_retry<O: QueueableOperation>(
-    operation: O,
-    max_retries: usize,
-    queue_manager: &QueueManager,
-) -> Result<O::Output, QueueError> {
-    let mut retries = 0;
-    let mut last_error = None;
-
-    while retries < max_retries {
-        match queue_manager.execute(operation).await {
-            Ok(result) => return Ok(result),
-            Err(e) => {
-                last_error = Some(e);
-                retries += 1;
-                tokio::time::sleep(backoff(retries)).await;
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| QueueError::InternalError("Max retries exceeded".to_string())))
-}
-```
-
-## Testing
-
-### Unit Tests
-- **Queue-Specific Tests**: Test each queue's `enqueue` and `process_next` methods with valid and invalid operations.
-- **Error Handling**: Test error propagation and retry logic.
-- **Priority Handling**: Test priority-based routing and bypass.
-- **Configuration**: Test queue initialization with various configurations.
-
-### Integration Tests
-- **Queue Routing**: Test `QueryRouter` routing logic for different operation types and providers.
-- **Load Balancing**: Test load balancing across multiple queues or providers.
-- **Concurrency**: Test concurrent enqueue/dequeue operations.
-- **Graceful Shutdown**: Test shutdown behavior with in-flight operations.
-
-### Example Test
-```rust
-#[tokio::test]
-async fn test_priority_queue() {
-    let queue = PriorityQueue::new(10);
-    let operation1 = TestOperation::new(1, 1000);  // High priority
-    let operation2 = TestOperation::new(2, 1000);  // Low priority
-
-    queue.enqueue(Box::new(operation1)).await.unwrap();
-    queue.enqueue(Box::new(operation2)).await.unwrap();
-
-    let result = queue.process_next().await.unwrap();
-    assert_eq!(result.unwrap().downcast_ref::<u32>(), Some(&1));
-}
-```
-
-```
-<!-- BEGIN queueing_system (generated — do not edit by hand) -->
-... rendered active rules for this context ...
-<!-- END queueing_system -->
-```
-
-## MVP Scope
-
-### In Scope
-- Implementation of `ResourceLimitedQueue`, `RateLimitedQueue`, and `PriorityQueue`.
-- `QueryRouter` for routing operations to the appropriate queue.
-- `QueueManager` for managing the queue system and executing operations.
-- Basic error handling and retry logic.
-- Configuration via `config.toml`.
-- Unit and integration tests for core functionality.
-- Observability via `QueueStats` and `QueueEventHandler`.
-
-### Out of Scope (Future Work)
-- **Dynamic Configuration**: Support for runtime reconfiguration of queues.
-- **Load Balancing**: Distribute operations across multiple queues or providers.
-- **Advanced Observability**: Support for custom event handlers (e.g., Prometheus metrics, OpenTelemetry).
-- **Semantic Caching**: Cache operation results to avoid redundant computations.
-- **Distributed Queueing**: Support for distributed queueing across multiple machines.
-- **GPU Acceleration**: Full support for GPU-accelerated operations.
-
-## Open Decisions
-
-1. **Queue Persistence**: Should queues persist operations across restarts? (Current decision: no, but may be added later.)
-2. **Operation Deduplication**: Should duplicate operations be deduplicated? (Current decision: no, but may be added later.)
-3. **Priority Inversion**: How should priority inversion be handled? (Current decision: ignore for MVP, but may be addressed later.)
-
-## Definition of Done
-
-- All queues implement the `QueueStrategy` trait.
-- `QueryRouter` and `QueueManager` are fully implemented and tested.
-- Configuration is fully supported via `config.toml` or environment variables.
-- Error handling covers all common failure modes.
-- Unit and integration tests pass for all implemented queues.
-- Documentation includes usage examples and configuration guides.
-- No hardcoded values for queue capacities, rate limits, or timeouts.
-- The module is self-contained and can be extracted into a separate crate if needed.
-- Observability metrics are exposed via `QueueStats` and `QueueEventHandler`.
+- Unit: `gate::tests` (20), `rate::bucket_tests`, `retry::tests`,
+  `queue::tests` (per-supplier isolation, rate limit, priority, shutdown,
+  capacity, stats).
+- Live, no mocks: `tests/providers` (contract per supplier) and
+  `tests/interference` (one supplier cannot affect another, including
+  `saturating_one_providers_gate_affects_only_that_provider`). Run with
+  `scripts/test-providers.sh`.
