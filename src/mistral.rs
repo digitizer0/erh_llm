@@ -11,6 +11,7 @@ use std::pin::Pin;
 
 use crate::errors::{ErhLlmError, Result};
 use crate::provider::{LlmProvider, MistralConfig};
+use crate::retry::{send_with_retry, RetryPolicy};
 use crate::{ChatMessage as ErhChatMessage, ModelConfig};
 #[cfg(feature = "tools")]
 use crate::ComponentRegistry;
@@ -327,14 +328,23 @@ pub struct MistralClient {
     client: Client,
     api_key: String,
     base_url: String,
+    retry: RetryPolicy,
 }
 
 impl MistralClient {
     pub fn new(api_key: impl Into<String>) -> Self {
-        Self { client: Client::new(), api_key: api_key.into(), base_url: BASE_URL.into() }
+        Self {
+            client: Client::new(),
+            api_key: api_key.into(),
+            base_url: BASE_URL.into(),
+            retry: RetryPolicy::default(),
+        }
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self { self.base_url = url.into(); self }
+
+    /// Sets how throttled (429) and overloaded (503) responses are retried.
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self { self.retry = retry; self }
 
     fn auth(&self, rb: RequestBuilder) -> RequestBuilder { rb.bearer_auth(&self.api_key) }
 
@@ -346,8 +356,9 @@ impl MistralClient {
     }
 
     pub async fn chat(&self, req: ChatRequest) -> std::result::Result<ChatResponse, MistralError> {
-        let resp = self.auth(self.client.post(format!("{}/chat/completions", self.base_url)))
-            .json(&req).send().await?;
+        let resp = send_with_retry(&self.retry, || {
+            self.auth(self.client.post(format!("{}/chat/completions", self.base_url))).json(&req)
+        }).await?;
         Ok(Self::check(resp).await?.json().await?)
     }
 
@@ -355,8 +366,9 @@ impl MistralClient {
         &self, mut req: ChatRequest,
     ) -> std::result::Result<Pin<Box<dyn Stream<Item = std::result::Result<StreamChunk, MistralError>> + Send>>, MistralError> {
         req.stream = Some(true);
-        let resp = self.auth(self.client.post(format!("{}/chat/completions", self.base_url)))
-            .json(&req).send().await?;
+        let resp = send_with_retry(&self.retry, || {
+            self.auth(self.client.post(format!("{}/chat/completions", self.base_url))).json(&req)
+        }).await?;
         let resp = Self::check(resp).await?;
 
         use futures::StreamExt;
@@ -374,20 +386,23 @@ impl MistralClient {
     }
 
     pub async fn embeddings(&self, req: EmbeddingRequest) -> std::result::Result<EmbeddingResponse, MistralError> {
-        let resp = self.auth(self.client.post(format!("{}/embeddings", self.base_url)))
-            .json(&req).send().await?;
+        let resp = send_with_retry(&self.retry, || {
+            self.auth(self.client.post(format!("{}/embeddings", self.base_url))).json(&req)
+        }).await?;
         Ok(Self::check(resp).await?.json().await?)
     }
 
     pub async fn fim(&self, req: FimRequest) -> std::result::Result<FimResponse, MistralError> {
-        let resp = self.auth(self.client.post(format!("{}/fim/completions", self.base_url)))
-            .json(&req).send().await?;
+        let resp = send_with_retry(&self.retry, || {
+            self.auth(self.client.post(format!("{}/fim/completions", self.base_url))).json(&req)
+        }).await?;
         Ok(Self::check(resp).await?.json().await?)
     }
 
     pub async fn list_models(&self) -> std::result::Result<ModelList, MistralError> {
-        let resp = self.auth(self.client.get(format!("{}/models", self.base_url)))
-            .send().await?;
+        let resp = send_with_retry(&self.retry, || {
+            self.auth(self.client.get(format!("{}/models", self.base_url)))
+        }).await?;
         Ok(Self::check(resp).await?.json().await?)
     }
 }
@@ -401,6 +416,8 @@ pub struct MistralProvider {
     default_model: String,
     /// API root override (proxy, gateway, mock server); `None` = public API.
     base_url: Option<String>,
+    /// Retry behaviour for throttled/overloaded responses.
+    retry: RetryPolicy,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -417,11 +434,23 @@ impl MistralProvider {
             api_key: config.api_key,
             default_model: "mistral-medium-latest".into(),
             base_url: config.base_url,
+            retry: RetryPolicy::default(),
         }
     }
 
     pub fn with_api_key(api_key: String) -> Self {
-        Self { api_key, default_model: "mistral-medium-latest".into(), base_url: None }
+        Self {
+            api_key,
+            default_model: "mistral-medium-latest".into(),
+            base_url: None,
+            retry: RetryPolicy::default(),
+        }
+    }
+
+    /// Sets how throttled (429) and overloaded (503) responses are retried.
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Points the provider at another API root, e.g. `http://host/v1`.
@@ -435,7 +464,7 @@ impl MistralProvider {
     }
 
     fn client(&self) -> MistralClient {
-        let client = MistralClient::new(&self.api_key);
+        let client = MistralClient::new(&self.api_key).with_retry(self.retry);
         match &self.base_url {
             Some(url) => client.with_base_url(url.trim_end_matches('/')),
             None => client,

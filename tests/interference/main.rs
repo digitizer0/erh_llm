@@ -408,3 +408,49 @@ async fn interleaved_reuse_keeps_answers_correct() {
         }
     }
 }
+
+/// A burst on one cloud provider must not hurt another, and retries must absorb
+/// any throttling the burst causes.
+///
+/// Opt-in (it spends real API calls): set `ERH_TEST_BURST=<n>` (e.g. 20) to fire
+/// `n` concurrent requests at each of Mistral and Anthropic at the same moment.
+/// Throttled (429/529) responses are retried inside each provider, so every
+/// request must still succeed, and Ollama - which has no cloud limit - must be
+/// unaffected while both bursts are in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cloud_burst_is_absorbed_and_isolated() {
+    let _g = LOCK.lock().await;
+    init_gate();
+    let Some(n) = env("ERH_TEST_BURST").and_then(|v| v.parse::<usize>().ok()) else {
+        eprintln!("SKIPPED: set ERH_TEST_BURST=<n> to run the live burst test");
+        return;
+    };
+    let clouds: Vec<Target> = [Backend::Mistral, Backend::Anthropic]
+        .iter()
+        .filter_map(|b| target(*b))
+        .collect();
+    let Some(clouds) = at_least(1, clouds, "burst") else { return };
+    let bystanders: Vec<Target> = target(Backend::Ollama).into_iter().collect();
+
+    let mut set = JoinSet::new();
+    for t in &clouds {
+        for i in 0..n {
+            let t = t.clone();
+            set.spawn(async move { (format!("{}#{i}", t.backend.name()), ask(&t, "", vec![], PONG).await) });
+        }
+    }
+    for t in bystanders {
+        set.spawn(async move { (format!("bystander-{}", t.backend.name()), ask(&t, "", vec![], PONG).await) });
+    }
+
+    let mut failed = Vec::new();
+    while let Some(j) = set.join_next().await {
+        let (label, result) = j.expect("task panicked");
+        match result {
+            Ok(out) if out.to_lowercase().contains("pong") => {}
+            Ok(out) => failed.push(format!("{label}: wrong answer {out:?}")),
+            Err(e) => failed.push(format!("{label}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{} of the burst failed:\n{}", failed.len(), failed.join("\n"));
+}

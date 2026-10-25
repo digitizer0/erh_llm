@@ -9,6 +9,9 @@ use super::query_router::QueryRouter;
 use super::rate_limited_queue::RateLimitedQueue;
 use super::types::{QueueEventHandler, ProviderQueueConfig};
 
+/// External API providers that each get their own queue.
+const EXTERNAL_API_PROVIDERS: [&str; 2] = ["mistral", "anthropic"];
+
 /// Queue manager that handles routing of operations to appropriate queues
 pub struct QueueManager {
     router: QueryRouter,
@@ -56,21 +59,25 @@ impl QueueManager {
             None
         };
 
-        // Create API queues for external providers
+        // Create one API queue PER external provider. They must not share a
+        // queue: each provider has its own account limits, and a shared queue
+        // would make one provider's backlog delay another's requests.
         let mut api_queues = HashMap::new();
-        if config.external_api.enabled {
+        for provider in EXTERNAL_API_PROVIDERS {
+            let provider_config = config.external_api_for(provider);
+            if !provider_config.enabled {
+                continue;
+            }
             let api_config = super::rate_limited_queue::RateLimitConfig {
-                requests_per_minute: config.external_api.rate_limit_rpm,
-                burst_size: config.external_api.burst_size,
-                capacity: config.external_api.capacity,
+                requests_per_minute: provider_config.rate_limit_rpm,
+                burst_size: provider_config.burst_size,
+                capacity: provider_config.capacity,
                 default_timeout: std::time::Duration::from_secs(30),
             };
 
             let mut queue = RateLimitedQueue::new(api_config, event_handler.clone());
             queue.start();
-            let q =  Arc::new(queue);
-            api_queues.insert("mistral".to_string(), q.clone());
-            api_queues.insert("anthropic".to_string(), q.clone());
+            api_queues.insert((*provider).to_string(), Arc::new(queue));
         }
 
         let router = QueryRouter::new(native_queue, ollama_queue, api_queues);
@@ -94,6 +101,12 @@ impl QueueManager {
         O: std::future::Future<Output = crate::errors::Result<String>> + 'static,
     {
         operation.await
+    }
+
+    /// The queue serving one external API provider (`"mistral"`, `"anthropic"`),
+    /// or `None` if that provider's queue is disabled.
+    pub fn api_queue(&self, provider: &str) -> Option<&Arc<RateLimitedQueue>> {
+        self.router.api_queue(provider)
     }
 
     /// Get the event handler for observability

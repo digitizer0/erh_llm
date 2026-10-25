@@ -43,6 +43,11 @@ ERH_TEST_ANTHROPIC_MODEL=claude-haiku-4-5       # optional
 * Known gap pinned by the harness: `Query` does not forward tools to Mistral and has no streaming path for it (single fallback chunk); real Mistral streaming is covered at the provider level.
 * The harness needs the opt-in `anthropic` and `mistral` features. `scripts/test-providers.sh` passes it and runs both binaries; a bare `cargo test` skips them (`required-features`). Without a feature, the matching `LLM::Anthropic` / `LLM::MistralAI` returns a `ConfigError` saying so.
 
+### Rate limits, retries and queues
+
+* Each supplier has its **own** limiter; nothing is shared. Native serializes through the global generation gate (one GPU, one model); Ollama queues in the Ollama server; Mistral and Anthropic answer 429/503/529 when throttled, so their clients retry **inside the provider** (`RetryPolicy`: 3 retries, 1 s doubling to 30 s, honours `Retry-After`; `with_retry(RetryPolicy::none())` disables it). Auth errors (401/403) are never retried.
+* `QueueManager` builds a separate queue per external provider (`mistral`, `anthropic`); override one with `ProviderQueueConfig::providers`.
+* `ERH_TEST_BURST=<n>` (e.g. `15`) enables `cloud_burst_is_absorbed_and_isolated`, which fires `n` concurrent requests at each cloud provider (real API calls) and checks they all succeed while Ollama is unaffected.
 ### No-interference tests (`tests/interference/`)
 
 A second binary proves one supplier never affects another. Suppliers share process-global state (the native generation gate, the native model cache, the runtime), so it is a separate binary, installs a capacity-1 gate, and runs its tests serially. Backends that are not configured are skipped as above.

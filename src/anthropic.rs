@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::{ErhLlmError, Result};
 use crate::provider::{AnthropicConfig, LlmProvider};
+use crate::retry::{send_with_retry, RetryPolicy};
 use crate::{ChatMessage as ErhChatMessage, ModelConfig};
 #[cfg(feature = "tools")]
 use crate::ComponentRegistry;
@@ -347,6 +348,7 @@ pub struct AnthropicClient {
     api_key: String,
     client: reqwest::Client,
     base_url: String,
+    retry: RetryPolicy,
 }
 
 impl AnthropicClient {
@@ -356,7 +358,15 @@ impl AnthropicClient {
             api_key: api_key.into(),
             client: reqwest::Client::new(),
             base_url: DEFAULT_BASE_URL.to_string(),
+            retry: RetryPolicy::default(),
         }
+    }
+
+    /// Sets how throttled (429), overloaded (529) and unavailable (503)
+    /// responses are retried.
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Points the client at another API root (proxy, gateway, mock server).
@@ -388,7 +398,8 @@ impl AnthropicClient {
 
     /// Non-streaming chat request.
     pub async fn send(&self, request: &ChatRequest) -> std::result::Result<ChatResponse, AnthropicApiError> {
-        let resp = self.base_request(&self.messages_url()).json(request).send().await?;
+        let url = self.messages_url();
+        let resp = send_with_retry(&self.retry, || self.base_request(&url).json(request)).await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -411,7 +422,8 @@ impl AnthropicClient {
         let mut req = request.clone();
         req.stream = Some(true);
 
-        let resp = self.base_request(&self.messages_url()).json(&req).send().await?;
+        let url = self.messages_url();
+        let resp = send_with_retry(&self.retry, || self.base_request(&url).json(&req)).await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -467,7 +479,8 @@ impl AnthropicClient {
         #[derive(Deserialize)]
         struct CountResponse { input_tokens: u32 }
 
-        let resp = self.base_request(&self.count_tokens_url()).json(request).send().await?;
+        let url = self.count_tokens_url();
+        let resp = send_with_retry(&self.retry, || self.base_request(&url).json(request)).await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -758,15 +771,23 @@ pub struct AnthropicOptions {
 pub struct AnthropicProvider {
     api_key: String,
     base_url: Option<String>,
+    retry: RetryPolicy,
 }
 
 impl AnthropicProvider {
     /// Creates a provider from `config`, honouring `config.base_url`.
     pub fn new(config: AnthropicConfig) -> Self {
-        Self { api_key: config.api_key, base_url: config.base_url }
+        Self { api_key: config.api_key, base_url: config.base_url, retry: RetryPolicy::default() }
     }
     pub fn with_api_key(api_key: impl Into<String>) -> Self {
-        Self { api_key: api_key.into(), base_url: None }
+        Self { api_key: api_key.into(), base_url: None, retry: RetryPolicy::default() }
+    }
+
+    /// Sets how throttled (429), overloaded (529) and unavailable (503)
+    /// responses are retried.
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Points the provider at another API root (proxy, gateway, mock server).
@@ -777,7 +798,7 @@ impl AnthropicProvider {
 
     /// Expose the underlying client for advanced use (streaming, token counting, etc.).
     pub fn client(&self) -> AnthropicClient {
-        let client = AnthropicClient::new(&self.api_key);
+        let client = AnthropicClient::new(&self.api_key).with_retry(self.retry);
         match &self.base_url {
             Some(url) => client.with_base_url(url.clone()),
             None => client,

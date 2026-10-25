@@ -2,8 +2,11 @@
 //! never panics. These tests need no API keys; the two cloud tests only need
 //! internet access (skip them with `ERH_TEST_OFFLINE=1`).
 
+use std::time::{Duration, Instant};
+
 use erh_llm::{
-    AnthropicProvider, ErhLlmError, MistralProvider, MyLlamaCppConfig, OllamaProvider, LLM,
+    AnthropicProvider, ErhLlmError, MistralProvider, MyLlamaCppConfig, OllamaProvider, RetryPolicy,
+    LLM,
 };
 
 use crate::common::*;
@@ -63,6 +66,36 @@ async fn anthropic_rejects_bad_key() {
     q.setup.prompt = "hi".into();
     let err = q.execute().await.expect_err("must fail");
     assert!(matches!(err, ErhLlmError::AnthropicError(_)), "query: {err:?}");
+}
+
+/// Auth failures are final: a 401 must come back at once, not after retry waits.
+///
+/// The policy is set to wait at least 5 s before any retry, so if a 401 were
+/// (wrongly) retried the call would blow the time budget.
+#[tokio::test]
+async fn auth_errors_are_not_retried() {
+    if offline() {
+        eprintln!("SKIPPED: ERH_TEST_OFFLINE set");
+        return;
+    }
+    let patient = RetryPolicy {
+        max_retries: 5,
+        base_delay: Duration::from_secs(10),
+        max_delay: Duration::from_secs(60),
+    };
+    let budget = Duration::from_secs(4);
+
+    let m = MistralProvider::with_api_key("invalid-key".into()).with_retry(patient);
+    let started = Instant::now();
+    let err = p_chat(&m, &model(&mistral_model()), vec![], "hi").await.expect_err("must fail");
+    assert!(matches!(err, ErhLlmError::MistralError(_)), "{err:?}");
+    assert!(started.elapsed() < budget, "mistral 401 was retried: {:?}", started.elapsed());
+
+    let a = AnthropicProvider::with_api_key("invalid-key").with_retry(patient);
+    let started = Instant::now();
+    let err = p_chat(&a, &model(&anthropic_model()), vec![], "hi").await.expect_err("must fail");
+    assert!(matches!(err, ErhLlmError::AnthropicError(_)), "{err:?}");
+    assert!(started.elapsed() < budget, "anthropic 401 was retried: {:?}", started.elapsed());
 }
 
 /// A missing GGUF is an error, not a panic or abort.

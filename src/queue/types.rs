@@ -10,10 +10,24 @@ pub struct ProviderQueueConfig {
     pub native: NativeQueueConfig,
     /// Ollama provider configuration
     pub ollama: OllamaQueueConfig,
-    /// External API provider configuration
+    /// Default configuration for every external API provider (`mistral`,
+    /// `anthropic`). Each provider still gets its OWN queue built from it.
     pub external_api: ExternalApiQueueConfig,
+    /// Per-provider overrides of [`ProviderQueueConfig::external_api`], keyed by
+    /// provider name (`"mistral"`, `"anthropic"`). A provider with no entry
+    /// uses the default; an entry with `enabled: false` bypasses that
+    /// provider's queue only.
+    pub providers: std::collections::HashMap<String, ExternalApiQueueConfig>,
     /// Embedding provider configuration
     pub embedding: EmbeddingQueueConfig,
+}
+
+impl ProviderQueueConfig {
+    /// The queue configuration for one external API provider: its override if
+    /// present, otherwise the shared default.
+    pub fn external_api_for(&self, provider: &str) -> &ExternalApiQueueConfig {
+        self.providers.get(provider).unwrap_or(&self.external_api)
+    }
 }
 
 /// Native queue configuration
@@ -106,6 +120,7 @@ impl Default for ProviderQueueConfig {
             native: NativeQueueConfig::default(),
             ollama: OllamaQueueConfig::default(),
             external_api: ExternalApiQueueConfig::default(),
+            providers: std::collections::HashMap::new(),
             embedding: EmbeddingQueueConfig::default(),
         }
     }

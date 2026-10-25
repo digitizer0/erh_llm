@@ -707,6 +707,7 @@ async fn test_queue_manager_disabled_queues() {
             burst_size: 10,
             capacity: 100,
         },
+        providers: std::collections::HashMap::new(),
         embedding: super::types::EmbeddingQueueConfig {
             enabled: false,
             capacity: 10,
@@ -815,4 +816,151 @@ async fn test_queue_statistics() {
     assert_eq!(final_stats.in_flight, 0);
     assert_eq!(final_stats.completed, 5);
     assert_eq!(final_stats.failed, 0);
+}
+// ── Per-provider queue isolation ─────────────────────────────────────────────
+
+/// An operation that takes `delay` to finish, standing in for a slow API call.
+struct SlowOperation {
+    metadata: OperationMetadata,
+    delay: Duration,
+}
+
+impl SlowOperation {
+    fn new(provider: &str, delay: Duration) -> Self {
+        let mut metadata = MockOperation::new(provider, String::new(), OperationType::LlmQuery).metadata;
+        metadata.timeout = Duration::from_secs(60);
+        Self { metadata, delay }
+    }
+}
+
+#[async_trait::async_trait]
+impl QueueableOperation for SlowOperation {
+    async fn execute(&self) -> crate::errors::Result<String> {
+        tokio::time::sleep(self.delay).await;
+        Ok(self.metadata.provider.clone())
+    }
+
+    fn metadata(&self) -> &OperationMetadata {
+        &self.metadata
+    }
+
+    fn operation_type(&self) -> OperationType {
+        OperationType::LlmQuery
+    }
+}
+
+/// Mistral and Anthropic must each get their own queue, never a shared one.
+#[tokio::test]
+async fn test_external_providers_have_separate_queues() {
+    let manager = QueueManager::new(ProviderQueueConfig::default(), Arc::new(LoggingEventHandler));
+
+    let mistral = manager.api_queue("mistral").expect("mistral queue");
+    let anthropic = manager.api_queue("anthropic").expect("anthropic queue");
+    assert!(!Arc::ptr_eq(mistral, anthropic), "providers share one queue");
+}
+
+/// A per-provider override applies to that provider only.
+#[tokio::test]
+async fn test_provider_override_is_isolated() {
+    let mut config = ProviderQueueConfig::default();
+    config.providers.insert(
+        "mistral".into(),
+        ExternalApiQueueConfig { enabled: false, ..ExternalApiQueueConfig::default() },
+    );
+    assert!(!config.external_api_for("mistral").enabled);
+    assert!(config.external_api_for("anthropic").enabled);
+
+    let manager = QueueManager::new(config, Arc::new(LoggingEventHandler));
+    assert!(manager.api_queue("mistral").is_none(), "disabled provider still has a queue");
+    assert!(manager.api_queue("anthropic").is_some());
+}
+
+/// A backlog on one provider must not delay another provider's requests.
+///
+/// Four 400 ms Mistral calls are queued first (about 1.6 s of serial work on its
+/// queue); an Anthropic call submitted right behind them must still finish on
+/// its own, in roughly one call's time. With the old shared queue it waited
+/// for the whole Mistral backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_backlog_on_one_provider_does_not_delay_another() {
+    let manager = Arc::new(QueueManager::new(
+        ProviderQueueConfig::default(),
+        Arc::new(LoggingEventHandler),
+    ));
+    let slow = Duration::from_millis(400);
+
+    let mut mistral = Vec::new();
+    for _ in 0..4 {
+        let m = Arc::clone(&manager);
+        mistral.push(tokio::spawn(async move {
+            m.execute(SlowOperation::new("mistral", slow)).await
+        }));
+    }
+    // Let the Mistral backlog form before the Anthropic call arrives.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let started = std::time::Instant::now();
+    let out = manager
+        .execute(SlowOperation::new("anthropic", slow))
+        .await
+        .expect("anthropic call failed");
+    let anthropic_took = started.elapsed();
+
+    assert_eq!(out, "anthropic");
+    assert!(
+        anthropic_took < Duration::from_millis(1000),
+        "anthropic waited behind mistral's backlog: {anthropic_took:?}"
+    );
+
+    for handle in mistral {
+        assert_eq!(handle.await.unwrap().unwrap(), "mistral");
+    }
+}
+
+/// An idle queue sleeps (no busy loop) but must wake for every new request,
+/// including a burst that arrives while it is mid-execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_idle_api_queue_wakes_for_new_work() {
+    let manager = Arc::new(QueueManager::new(
+        ProviderQueueConfig::default(),
+        Arc::new(LoggingEventHandler),
+    ));
+
+    // Let the queue go idle, then submit work after a pause.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = tokio::time::timeout(
+        Duration::from_secs(2),
+        manager.execute(SlowOperation::new("mistral", Duration::from_millis(20))),
+    )
+    .await
+    .expect("idle queue never woke for the first request")
+    .unwrap();
+    assert_eq!(first, "mistral");
+
+    // A burst submitted together must all be served, in turn, without stalling.
+    let mut burst = Vec::new();
+    for _ in 0..8 {
+        let m = Arc::clone(&manager);
+        burst.push(tokio::spawn(async move {
+            m.execute(SlowOperation::new("mistral", Duration::from_millis(20))).await
+        }));
+    }
+    for handle in burst {
+        let out = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("queue stalled during a burst")
+            .unwrap()
+            .unwrap();
+        assert_eq!(out, "mistral");
+    }
+
+    // And once more after going idle again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        manager.execute(SlowOperation::new("anthropic", Duration::from_millis(20))),
+    )
+    .await
+    .expect("idle queue never woke after a burst")
+    .unwrap();
 }

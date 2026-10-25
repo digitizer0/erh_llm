@@ -34,6 +34,11 @@ impl QueryRouter {
         }
     }
 
+    /// The API queue for `provider`, if one is configured.
+    pub fn api_queue(&self, provider: &str) -> Option<&Arc<RateLimitedQueue>> {
+        self.api_queues.get(provider)
+    }
+
     /// Route an operation to the appropriate queue or execute directly
     pub async fn route(&self, operation: impl QueueableOperation + 'static) -> crate::errors::Result<String> {
         // Embeddings bypass queue entirely

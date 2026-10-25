@@ -91,6 +91,9 @@ pub struct RateLimitedQueue {
     config: RateLimitConfig,
     /// Shutdown flag
     shutdown: Arc<tokio::sync::Notify>,
+    /// Wakes the processing loop when a request has been queued, so an empty
+    /// queue sleeps instead of spinning.
+    work: Arc<tokio::sync::Notify>,
 }
 
 impl RateLimitedQueue {
@@ -113,6 +116,7 @@ impl RateLimitedQueue {
             event_handler,
             config,
             shutdown,
+            work: Arc::new(tokio::sync::Notify::new()),
         };
 
         // Start the token refill task
@@ -184,17 +188,21 @@ impl RateLimitedQueue {
         let stats = self.stats.clone();
         let event_handler = self.event_handler.clone();
         let config = self.config.clone();
+        let work = self.work.clone();
         let shutdown = self.shutdown.clone();
 
         // Spawn a task to move requests from channel to priority queue
         tokio::spawn({
             let priority_queue = priority_queue.clone();
             let receiver = receiver.clone();
+            let work = work.clone();
             async move {
                 let mut receiver = receiver.lock().await;
                 while let Some(request) = receiver.recv().await {
                     let mut queue = priority_queue.lock().await;
                     queue.push(request);
+                    drop(queue);
+                    work.notify_one();
                 }
             }
         });
@@ -203,6 +211,7 @@ impl RateLimitedQueue {
         tokio::spawn(async move {
             let priority_queue = priority_queue.clone();
             let shutdown = shutdown.clone();
+            let work = work.clone();
 
             loop {
                 tokio::select! {
@@ -270,6 +279,11 @@ impl RateLimitedQueue {
                                 request_id,
                                 execution_time_ms: start_time.elapsed().as_millis() as u64,
                             });
+                        } else {
+                            // Nothing queued: release the lock and sleep until a
+                            // request arrives (a stored permit is never lost).
+                            drop(queue);
+                            work.notified().await;
                         }
                     } => {}
                 }

@@ -14,6 +14,7 @@ mod mistral;
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
 pub mod errors;
+pub mod retry;
 #[cfg(feature="tools")]
 mod components;
 
@@ -27,6 +28,7 @@ pub mod queue;
 
 pub use composer::{ComposedPrompt, PromptComposer};
 pub use errors::{ErhLlmError, Result};
+pub use retry::RetryPolicy;
 #[cfg(all(feature="embedding",feature="native"))]
 pub use embedding::{
     EmbeddingClient, EmbeddingError, EmbeddingProvider,
