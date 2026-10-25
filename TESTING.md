@@ -18,6 +18,32 @@ This document provides instructions for testing the `erh_llm` project, including
 
 ---
 
+## Provider Harness (Native, Ollama, Mistral, Anthropic)
+
+`tests/providers/` is a **live** regression harness: nothing is mocked, every test talks to the real backend. It runs one contract through `Query` (what Ullabella uses) for all four backends, the `LlmProvider` trait contract for Ollama/Mistral/Anthropic, typed-failure tests, and a coexistence test that guards against any backend being compiled out by another (all four must exist in one build and run in one process).
+
+Run it with `scripts/test-providers.sh` (extra args go to `cargo test`, e.g. `scripts/test-providers.sh ollama`). The script sources `~/.config/erh/test-providers.env` (override with `ERH_TEST_ENV_FILE`):
+
+```sh
+ERH_TEST_OLLAMA_URL=http://100.97.45.94:11434
+ERH_TEST_OLLAMA_MODEL=qwen3.5:4b
+ERH_TEST_OLLAMA_EMBED_MODEL=nomic-embed-text   # optional
+MISTRAL_API_KEY=...
+ANTHROPIC_API_KEY=...
+ERH_TEST_NATIVE_MODEL=/path/to/chat-model.gguf
+ERH_TEST_NATIVE_TOOLS=1                         # if that model can call tools
+ERH_TEST_MISTRAL_MODEL=mistral-small-latest     # optional
+ERH_TEST_ANTHROPIC_MODEL=claude-haiku-4-5       # optional
+```
+
+* A backend with no configuration is **skipped** (a `SKIPPED:` line is printed; use `-- --nocapture` to see it). Set `ERH_TEST_REQUIRE_ALL=1` (CI / pre-release) to make a missing backend **fail** instead.
+* `ERH_TEST_OFFLINE=1` skips the two tests that need internet but no key (bad-key 401 checks).
+* Tests are named `query_suite::<scenario>::<backend>`, `provider_suite::<backend>::<scenario>`, so `cargo test --test providers anthropic` runs one backend.
+* Assertions are deliberately lenient (answer *contains* a word, temperature 0) because real models are non-deterministic; a failure that reproduces is a real regression.
+* Known gap pinned by the harness: `Query` does not forward tools to Mistral and has no streaming path for it (single fallback chunk); real Mistral streaming is covered at the provider level.
+
+---
+
 ## Prerequisites
 
 1. **Rust Toolchain**: Ensure you have the latest stable Rust toolchain installed.

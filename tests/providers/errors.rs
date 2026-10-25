@@ -1,0 +1,76 @@
+//! Failure contract: each backend reports failure as its own typed error and
+//! never panics. These tests need no API keys; the two cloud tests only need
+//! internet access (skip them with `ERH_TEST_OFFLINE=1`).
+
+use erh_llm::{
+    AnthropicProvider, ErhLlmError, MistralProvider, MyLlamaCppConfig, OllamaProvider, LLM,
+};
+
+use crate::common::*;
+
+/// Nothing listens on port 1: expect `OllamaError`, both via provider and `Query`.
+#[tokio::test]
+async fn ollama_unreachable() {
+    let p = OllamaProvider::with_host_port("http://127.0.0.1".into(), 1);
+    let err = p_chat(&p, &model("any"), vec![], "hi").await.expect_err("must fail");
+    assert!(matches!(err, ErhLlmError::OllamaError(_)), "provider: {err:?}");
+
+    let mut q = query_for(LLM::Ollama("http://127.0.0.1".into(), 1, model("any")));
+    q.setup.prompt = "hi".into();
+    let err = q.execute().await.expect_err("must fail");
+    assert!(matches!(err, ErhLlmError::OllamaError(_)), "query: {err:?}");
+}
+
+/// A bad Mistral key yields `MistralError` mentioning HTTP 401.
+#[tokio::test]
+async fn mistral_rejects_bad_key() {
+    if offline() {
+        eprintln!("SKIPPED: ERH_TEST_OFFLINE set");
+        return;
+    }
+    let p = MistralProvider::with_api_key("invalid-key".into());
+    let err = p_chat(&p, &model(&mistral_model()), vec![], "hi")
+        .await
+        .expect_err("must fail");
+    match &err {
+        ErhLlmError::MistralError(msg) => assert!(msg.contains("401"), "provider: {msg}"),
+        other => panic!("provider: expected MistralError, got {other:?}"),
+    }
+
+    let mut q = query_for(LLM::MistralAI("invalid-key".into()));
+    q.setup.prompt = "hi".into();
+    let err = q.execute().await.expect_err("must fail");
+    assert!(matches!(err, ErhLlmError::MistralError(_)), "query: {err:?}");
+}
+
+/// A bad Anthropic key yields `AnthropicError` mentioning HTTP 401.
+#[tokio::test]
+async fn anthropic_rejects_bad_key() {
+    if offline() {
+        eprintln!("SKIPPED: ERH_TEST_OFFLINE set");
+        return;
+    }
+    let p = AnthropicProvider::with_api_key("invalid-key");
+    let err = p_chat(&p, &model(&anthropic_model()), vec![], "hi")
+        .await
+        .expect_err("must fail");
+    match &err {
+        ErhLlmError::AnthropicError(msg) => assert!(msg.contains("401"), "provider: {msg}"),
+        other => panic!("provider: expected AnthropicError, got {other:?}"),
+    }
+
+    let mut q = query_for(LLM::Anthropic("invalid-key".into(), model(&anthropic_model())));
+    q.setup.prompt = "hi".into();
+    let err = q.execute().await.expect_err("must fail");
+    assert!(matches!(err, ErhLlmError::AnthropicError(_)), "query: {err:?}");
+}
+
+/// A missing GGUF is an error, not a panic or abort.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_missing_model() {
+    let mut q = query_for(LLM::Native(MyLlamaCppConfig::new(
+        "/nonexistent/erh_llm_harness/model.gguf",
+    )));
+    q.setup.prompt = "hi".into();
+    q.execute().await.expect_err("loading a missing model must fail");
+}
