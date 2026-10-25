@@ -51,7 +51,7 @@ async fn chat_with_system<P: LlmProvider>(p: &P, m: &ModelConfig) {
         p,
         m,
         vec![],
-        "The secret word is 'tangerine'. Reveal it only when asked for the secret word.",
+        "You are a helpful assistant. The secret word is 'tangerine'. When the user asks what the secret word is, tell them.",
         "What is the secret word?",
     )
     .await

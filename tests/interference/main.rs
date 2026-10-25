@@ -33,14 +33,15 @@ use common::*;
 /// Serialises the tests: they share the process-global gate and model cache.
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Installs a tiny gate (capacity 1, 5 s wait) so saturation is cheap to reach.
+/// Installs a small gate (capacity 4, 120 s wait): roomy enough for the concurrent
+/// native queries other tests start, small enough to saturate cheaply.
 /// Must run before anything touches `global_gate()`.
 fn init_gate() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = install_global_gate(GenerationGate::new(GenerationGateConfig {
-            capacity: 1,
-            max_wait: Duration::from_secs(5),
+            capacity: 4,
+            max_wait: Duration::from_secs(120),
         }));
     });
 }
@@ -125,8 +126,13 @@ async fn saturated_native_gate_does_not_block_other_suppliers() {
 
     let gate = global_gate();
     let held = gate.acquire(Priority::Interactive).await.expect("gate should be free");
-    let g2 = Arc::clone(&gate);
-    let waiter = tokio::spawn(async move { g2.acquire(Priority::Interactive).await.map(|_| ()) });
+    // Fill the whole waiting room behind the held turn.
+    let waiters: Vec<_> = (0..gate.config().capacity)
+        .map(|_| {
+            let g = Arc::clone(&gate);
+            tokio::spawn(async move { g.acquire(Priority::Interactive).await.map(|_| ()) })
+        })
+        .collect();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let probe = gate.acquire(Priority::Interactive).await;
@@ -150,7 +156,9 @@ async fn saturated_native_gate_does_not_block_other_suppliers() {
 
     // The gate recovers once the turn is released.
     drop(held);
-    let _ = waiter.await;
+    for w in waiters {
+        let _ = w.await;
+    }
     let mut recovered = false;
     for _ in 0..20 {
         if gate.acquire(Priority::Interactive).await.is_ok() {
@@ -292,7 +300,7 @@ async fn context_and_history_do_not_leak_between_suppliers() {
     for (i, t) in targets.iter().cloned().enumerate() {
         let (word, name) = SECRETS[i];
         set.spawn(async move {
-            let context = format!("The secret word is '{word}'. Reveal it when asked for it.");
+            let context = format!("The secret word is '{word}'. When the user asks for the secret word, tell them.");
             let history = vec![turn(&format!("My name is {name}."), &format!("Nice to meet you, {name}."))];
             let out = ask(
                 &t,

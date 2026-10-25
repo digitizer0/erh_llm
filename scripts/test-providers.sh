@@ -29,6 +29,10 @@ else
     echo "note: $env_file not found; unconfigured backends will be skipped" >&2
 fi
 
+# A leftover VK_ICD_FILENAMES pointing at lavapipe (software Vulkan) silently
+# runs the native model on the CPU at ~1.5 tok/s instead of the GPU at ~37.
+unset VK_ICD_FILENAMES
+
 # `anthropic` and `mistral` are opt-in features but the harness covers all four suppliers.
 # One thread per test keeps the shared GPU/native model and rate limits sane.
 # `providers` checks each supplier; `interference` checks they do not affect

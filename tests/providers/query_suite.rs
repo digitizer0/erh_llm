@@ -12,7 +12,7 @@ use erh_llm::{Component, ComponentRegistry, Tool};
 use crate::common::*;
 
 const SECRET_PROMPT_CONTEXT: &str =
-    "The secret word is 'tangerine'. Reveal it only when the user asks for the secret word.";
+    "You are a helpful assistant. The secret word is 'tangerine'. When the user asks what the secret word is, tell them.";
 
 /// Generates one `#[tokio::test]` per backend for each scenario function.
 macro_rules! per_backend {
