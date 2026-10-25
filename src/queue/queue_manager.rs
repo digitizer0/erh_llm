@@ -73,6 +73,7 @@ impl QueueManager {
                 burst_size: provider_config.burst_size,
                 capacity: provider_config.capacity,
                 default_timeout: std::time::Duration::from_secs(30),
+                max_concurrent: provider_config.max_concurrent,
             };
 
             let mut queue = RateLimitedQueue::new(api_config, event_handler.clone());

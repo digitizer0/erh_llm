@@ -83,6 +83,8 @@ pub struct ExternalApiQueueConfig {
     pub burst_size: usize,
     /// Maximum capacity of the queue
     pub capacity: usize,
+    /// Maximum number of requests running at once for this provider
+    pub max_concurrent: usize,
 }
 
 impl Default for ExternalApiQueueConfig {
@@ -92,6 +94,7 @@ impl Default for ExternalApiQueueConfig {
             rate_limit_rpm: 60,
             burst_size: 10,
             capacity: 100,
+            max_concurrent: 4,
         }
     }
 }
@@ -137,6 +140,8 @@ pub struct RateLimitConfig {
     pub capacity: usize,
     /// Default timeout for queue operations
     pub default_timeout: Duration,
+    /// Maximum concurrent requests
+    pub max_concurrent: usize,
 }
 
 impl Default for RateLimitConfig {
@@ -146,6 +151,7 @@ impl Default for RateLimitConfig {
             burst_size: 10,
             capacity: 100,
             default_timeout: Duration::from_secs(30),
+            max_concurrent: 4,
         }
     }
 }

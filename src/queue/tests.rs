@@ -148,6 +148,7 @@ async fn test_query_router_api_routing() {
             burst_size: 10,
             capacity: 100,
             default_timeout: Duration::from_secs(30),
+            max_concurrent: 4,
         },
         event_handler.clone(),
     );
@@ -267,6 +268,7 @@ async fn test_rate_limited_queue_priority() {
         burst_size: 10,
         capacity: 100,
         default_timeout: Duration::from_secs(30),
+        max_concurrent: 4,
     };
 
     let mut queue = RateLimitedQueue::new(config, event_handler.clone());
@@ -449,6 +451,7 @@ async fn test_rate_limited_queue_rate_limiting() {
         burst_size: 1,
         capacity: 10,
         default_timeout: Duration::from_secs(1),
+        max_concurrent: 4,
     };
 
     let mut queue = RateLimitedQueue::new(config, event_handler.clone());
@@ -482,13 +485,12 @@ async fn test_rate_limited_queue_rate_limiting() {
     queue.enqueue(request2).await.unwrap();
     let start_time2 = std::time::Instant::now();
     let result2 = rx2.await.unwrap();
-    let _duration2 = start_time2.elapsed();
+    let duration2 = start_time2.elapsed();
     assert!(result2.is_ok());
-    // With burst_size=1 and requests_per_minute=60, the second request should be delayed
-    // but the actual timing can vary due to async scheduling
-    // Let's just verify both requests completed successfully
-    // assert!(duration2 >= Duration::from_millis(100), "Duration was {:?}, expected at least 100ms", duration2);
-    // assert!(duration2 < Duration::from_millis(2000), "Duration was {:?}, expected less than 2000ms", duration2);
+    // burst_size=1 at 60 rpm: the bucket is empty after the first request, so the
+    // second must wait for the next token (about a second), not run immediately.
+    assert!(duration2 >= Duration::from_millis(700), "second request was not rate limited: {duration2:?}");
+    assert!(duration2 < Duration::from_millis(2500), "rate limit waited too long: {duration2:?}");
 }
 
 /// Test RateLimitedQueue capacity limits
@@ -500,6 +502,7 @@ async fn test_rate_limited_queue_capacity() {
         burst_size: 5,
         capacity: 3,
         default_timeout: Duration::from_secs(1),
+        max_concurrent: 4,
     };
 
     let mut queue = RateLimitedQueue::new(config, event_handler.clone());
@@ -706,6 +709,7 @@ async fn test_queue_manager_disabled_queues() {
             rate_limit_rpm: 60,
             burst_size: 10,
             capacity: 100,
+            max_concurrent: 4,
         },
         providers: std::collections::HashMap::new(),
         embedding: super::types::EmbeddingQueueConfig {
@@ -823,19 +827,25 @@ async fn test_queue_statistics() {
 struct SlowOperation {
     metadata: OperationMetadata,
     delay: Duration,
+    /// When set, `label` is appended to `order` as the operation runs.
+    label: Option<String>,
+    order: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 impl SlowOperation {
     fn new(provider: &str, delay: Duration) -> Self {
         let mut metadata = MockOperation::new(provider, String::new(), OperationType::LlmQuery).metadata;
         metadata.timeout = Duration::from_secs(60);
-        Self { metadata, delay }
+        Self { metadata, delay, label: None, order: None }
     }
 }
 
 #[async_trait::async_trait]
 impl QueueableOperation for SlowOperation {
     async fn execute(&self) -> crate::errors::Result<String> {
+        if let (Some(label), Some(order)) = (&self.label, &self.order) {
+            order.lock().unwrap().push(label.clone());
+        }
         tokio::time::sleep(self.delay).await;
         Ok(self.metadata.provider.clone())
     }
@@ -963,4 +973,192 @@ async fn test_idle_api_queue_wakes_for_new_work() {
     .await
     .expect("idle queue never woke after a burst")
     .unwrap();
+}
+
+// ── RateLimitedQueue behaviour ───────────────────────────────────────────────
+
+/// Builds and starts a queue with the given limits.
+fn started_queue(rpm: u32, burst: usize, max_concurrent: usize) -> RateLimitedQueue {
+    let mut queue = RateLimitedQueue::new(
+        RateLimitConfig {
+            requests_per_minute: rpm,
+            burst_size: burst,
+            capacity: 100,
+            default_timeout: Duration::from_secs(30),
+            max_concurrent,
+        },
+        Arc::new(LoggingEventHandler),
+    );
+    queue.start();
+    queue
+}
+
+/// Submits `op` to `queue` and returns the receiver for its result.
+async fn submit(
+    queue: &RateLimitedQueue,
+    op: impl QueueableOperation + 'static,
+) -> tokio::sync::oneshot::Receiver<crate::errors::Result<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    queue
+        .enqueue(ApiQueuedRequest {
+            metadata: op.metadata().clone(),
+            operation: Box::new(op),
+            response_tx: tx,
+        })
+        .await
+        .unwrap();
+    rx
+}
+
+/// The sustained start rate is a real limit: after the burst is spent, requests
+/// start at one per token interval (the old queue let every request through).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_rate_limit_caps_the_sustained_rate() {
+    // 120 rpm = one token every 500 ms; burst 2.
+    let queue = started_queue(120, 2, 8);
+    let started = std::time::Instant::now();
+
+    let mut done = Vec::new();
+    for _ in 0..6 {
+        done.push(submit(&queue, SlowOperation::new("mistral", Duration::from_millis(1))).await);
+    }
+    for rx in done {
+        rx.await.unwrap().unwrap();
+    }
+    let took = started.elapsed();
+
+    // 2 start at once; the other 4 start at +0.5, +1.0, +1.5, +2.0 s.
+    assert!(took >= Duration::from_millis(1900), "6 requests ran too fast for 120 rpm: {took:?}");
+    assert!(took < Duration::from_millis(3500), "rate limiter is too slow: {took:?}");
+}
+
+/// A burst up to `burst_size` starts immediately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_burst_starts_immediately() {
+    let queue = started_queue(60, 5, 8);
+    let started = std::time::Instant::now();
+
+    let mut done = Vec::new();
+    for _ in 0..5 {
+        done.push(submit(&queue, SlowOperation::new("mistral", Duration::from_millis(1))).await);
+    }
+    for rx in done {
+        rx.await.unwrap().unwrap();
+    }
+    assert!(started.elapsed() < Duration::from_millis(500), "burst was throttled: {:?}", started.elapsed());
+}
+
+/// Slow requests overlap (up to `max_concurrent`) instead of running one by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_requests_run_concurrently_up_to_the_cap() {
+    // 4 x 300 ms with 4 slots takes ~300 ms; with 2 slots ~600 ms; serial ~1200 ms.
+    for (slots, min, max) in [(4usize, 250u64, 700u64), (2, 550, 1000)] {
+        let queue = started_queue(0, 10, slots); // 0 rpm = unlimited rate
+        let started = std::time::Instant::now();
+        let mut done = Vec::new();
+        for _ in 0..4 {
+            done.push(submit(&queue, SlowOperation::new("mistral", Duration::from_millis(300))).await);
+        }
+        for rx in done {
+            rx.await.unwrap().unwrap();
+        }
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(min) && took < Duration::from_millis(max),
+            "{slots} slots: expected {min}..{max} ms, took {took:?}"
+        );
+    }
+}
+
+/// When requests wait, the highest priority goes first and equals keep arrival order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_priority_then_fifo_order() {
+    // One slot and one token every 300 ms, so everything after the first waits.
+    let queue = started_queue(200, 1, 1);
+
+    // The first request takes the only token immediately; the rest queue up.
+    let first = submit(&queue, SlowOperation::new("mistral", Duration::from_millis(1))).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut waiters = Vec::new();
+    for (name, priority) in [("low-a", Some(5)), ("low-b", Some(5)), ("none", None), ("urgent", Some(0))] {
+        let mut op = SlowOperation::new("mistral", Duration::from_millis(1));
+        op.metadata.priority = priority;
+        op.label = Some(name.to_string());
+        op.order = Some(Arc::clone(&order));
+        waiters.push(submit(&queue, op).await);
+        tokio::time::sleep(Duration::from_millis(5)).await; // distinct arrival times
+    }
+    first.await.unwrap().unwrap();
+    for rx in waiters {
+        rx.await.unwrap().unwrap();
+    }
+    assert_eq!(*order.lock().unwrap(), ["urgent", "low-a", "low-b", "none"]);
+}
+
+/// A full queue rejects instead of growing without bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_full_queue_rejects_new_requests() {
+    let mut queue = RateLimitedQueue::new(
+        RateLimitConfig {
+            requests_per_minute: 1,
+            burst_size: 1,
+            capacity: 2,
+            default_timeout: Duration::from_secs(30),
+            max_concurrent: 1,
+        },
+        Arc::new(LoggingEventHandler),
+    );
+    queue.start();
+
+    // The first takes the only token and runs; the next two fill the waiting room.
+    let _running = submit(&queue, SlowOperation::new("mistral", Duration::from_millis(500))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _w1 = submit(&queue, SlowOperation::new("mistral", Duration::from_millis(1))).await;
+    let _w2 = submit(&queue, SlowOperation::new("mistral", Duration::from_millis(1))).await;
+
+    let op = SlowOperation::new("mistral", Duration::from_millis(1));
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let result = queue
+        .enqueue(ApiQueuedRequest { metadata: op.metadata().clone(), operation: Box::new(op), response_tx: tx })
+        .await;
+    assert!(matches!(result, Err(crate::errors::ErhLlmError::QueueFull)), "{result:?}");
+}
+
+/// Shutdown answers every still-waiting request instead of leaving it hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_shutdown_cancels_waiting_requests() {
+    // 1 request per minute: after the first, everything else waits for a token.
+    let mut queue = started_queue(1, 1, 1);
+    let first = submit(&queue, SlowOperation::new("mistral", Duration::from_millis(1))).await;
+    first.await.unwrap().unwrap();
+
+    let waiting = submit(&queue, SlowOperation::new("mistral", Duration::from_millis(1))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    queue.shutdown().await;
+
+    let answer = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("waiting request was left hanging by shutdown")
+        .unwrap();
+    assert!(matches!(answer, Err(crate::errors::ErhLlmError::Cancelled)), "{answer:?}");
+    assert_eq!(queue.stats().await.cancelled, 1);
+    assert_eq!(queue.stats().await.pending, 0);
+}
+
+/// Stats add up: everything submitted is either completed, failed or timed out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stats_account_for_every_request() {
+    let queue = started_queue(0, 10, 4);
+    let mut done = Vec::new();
+    for _ in 0..6 {
+        done.push(submit(&queue, SlowOperation::new("mistral", Duration::from_millis(5))).await);
+    }
+    for rx in done {
+        rx.await.unwrap().unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let s = queue.stats().await;
+    assert_eq!((s.pending, s.in_flight, s.completed, s.failed), (0, 0, 6, 0), "{s:?}");
 }
