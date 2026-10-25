@@ -8,6 +8,7 @@ mod history;
 mod composer;
 pub mod provider;
 mod ollama;
+#[cfg(feature = "mistral")]
 mod mistral;
 //mod mistral_client;
 #[cfg(feature = "anthropic")]
@@ -46,6 +47,7 @@ pub use ollama::{OllamaProvider};
 pub use ollama::ModelOptions;
 #[cfg(feature="anthropic")]
 pub use anthropic::{AnthropicProvider, AnthropicOptions};
+#[cfg(feature = "mistral")]
 pub use mistral::{MistralProvider, MistralOptions};
 pub use history::HistoryConfig;
 use serde::{Deserialize, Serialize};
@@ -716,6 +718,7 @@ impl Query {
                     #[cfg(feature = "tools")] self.components.as_ref(),
                 ).await?
             }
+            #[cfg(feature = "mistral")]
             LLM::MistralAI(apikey) => {
                 let history = self.read_history()?;
                 let client = mistral::MistralClient::new(apikey);
@@ -782,6 +785,12 @@ impl Query {
                 let response = response?;
                 *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
                 response.content
+            }
+            #[cfg(not(feature = "mistral"))]
+            LLM::MistralAI(..) => {
+                return Err(ErhLlmError::ConfigError(
+                    "Mistral support is not compiled in; enable the `mistral` feature".into(),
+                ));
             }
             #[cfg(not(feature = "anthropic"))]
             LLM::Anthropic(..) => {

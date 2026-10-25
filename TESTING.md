@@ -41,7 +41,7 @@ ERH_TEST_ANTHROPIC_MODEL=claude-haiku-4-5       # optional
 * Tests are named `query_suite::<scenario>::<backend>`, `provider_suite::<backend>::<scenario>`, so `cargo test --test providers anthropic` runs one backend.
 * Assertions are deliberately lenient (answer *contains* a word, temperature 0) because real models are non-deterministic; a failure that reproduces is a real regression.
 * Known gap pinned by the harness: `Query` does not forward tools to Mistral and has no streaming path for it (single fallback chunk); real Mistral streaming is covered at the provider level.
-* The harness needs the opt-in `anthropic` feature. `scripts/test-providers.sh` passes it and runs both binaries; a bare `cargo test` skips them (`required-features`). Without the feature, `LLM::Anthropic` returns a `ConfigError` saying so.
+* The harness needs the opt-in `anthropic` and `mistral` features. `scripts/test-providers.sh` passes it and runs both binaries; a bare `cargo test` skips them (`required-features`). Without a feature, the matching `LLM::Anthropic` / `LLM::MistralAI` returns a `ConfigError` saying so.
 
 ### No-interference tests (`tests/interference/`)
 
@@ -56,7 +56,7 @@ A second binary proves one supplier never affects another. Suppliers share proce
 | `cancelling_one_query_does_not_affect_others` | 1 backend | `Query::cancel` on one query leaves every other query (same or other supplier) untouched |
 | `interleaved_reuse_keeps_answers_correct` | 2 backends | Reused `Query` objects interleaved across suppliers keep answering correctly |
 
-Run just this binary: `cargo test --features anthropic --test interference -- --test-threads=1`.
+Run just this binary: `cargo test --features anthropic,mistral --test interference -- --test-threads=1`.
 
 ---
 

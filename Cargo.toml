@@ -53,12 +53,12 @@ required-features = ["native", "embedding"]
 [[test]]
 name = "providers"
 path = "tests/providers/main.rs"
-required-features = ["anthropic"]
+required-features = ["anthropic", "mistral"]
 
 [[test]]
 name = "interference"
 path = "tests/interference/main.rs"
-required-features = ["anthropic"]
+required-features = ["anthropic", "mistral"]
 
 [features]
 default = ["tools","intel-arc"]
@@ -67,6 +67,7 @@ mysql_hist = ["dep:mysql"]
 mssql_hist = ["dep:tiberius"]
 tools = ["dep:schemars"]
 anthropic = []
+mistral = []
 reasoning = []
 embedding = []
 native = [
