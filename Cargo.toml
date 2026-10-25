@@ -50,6 +50,16 @@ name = "llama_cpp_benchmark"
 harness = false
 required-features = ["native", "embedding"]
 
+[[test]]
+name = "providers"
+path = "tests/providers/main.rs"
+required-features = ["anthropic"]
+
+[[test]]
+name = "interference"
+path = "tests/interference/main.rs"
+required-features = ["anthropic"]
+
 [features]
 default = ["tools","intel-arc"]
 sqlite_hist = ["dep:rusqlite", "dep:r2d2", "dep:r2d2_sqlite"]

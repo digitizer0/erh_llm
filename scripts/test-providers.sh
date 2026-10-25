@@ -29,5 +29,9 @@ else
     echo "note: $env_file not found; unconfigured backends will be skipped" >&2
 fi
 
+# `anthropic` is an opt-in feature but the harness covers all four suppliers.
 # One thread per test keeps the shared GPU/native model and rate limits sane.
-exec cargo test --test providers "$@" -- --test-threads=1
+# `providers` checks each supplier; `interference` checks they do not affect
+# each other.
+cargo test --features anthropic --test providers "$@" -- --test-threads=1
+exec cargo test --features anthropic --test interference "$@" -- --test-threads=1

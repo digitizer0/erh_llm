@@ -41,6 +41,22 @@ ERH_TEST_ANTHROPIC_MODEL=claude-haiku-4-5       # optional
 * Tests are named `query_suite::<scenario>::<backend>`, `provider_suite::<backend>::<scenario>`, so `cargo test --test providers anthropic` runs one backend.
 * Assertions are deliberately lenient (answer *contains* a word, temperature 0) because real models are non-deterministic; a failure that reproduces is a real regression.
 * Known gap pinned by the harness: `Query` does not forward tools to Mistral and has no streaming path for it (single fallback chunk); real Mistral streaming is covered at the provider level.
+* The harness needs the opt-in `anthropic` feature. `scripts/test-providers.sh` passes it and runs both binaries; a bare `cargo test` skips them (`required-features`). Without the feature, `LLM::Anthropic` returns a `ConfigError` saying so.
+
+### No-interference tests (`tests/interference/`)
+
+A second binary proves one supplier never affects another. Suppliers share process-global state (the native generation gate, the native model cache, the runtime), so it is a separate binary, installs a capacity-1 gate, and runs its tests serially. Backends that are not configured are skipped as above.
+
+| Test | Needs | Proves |
+|---|---|---|
+| `saturated_native_gate_does_not_block_other_suppliers` | 1 non-native backend (+ native for the converse) | A fully saturated native gate never delays or fails Ollama/Mistral/Anthropic; native itself is gated; the gate recovers |
+| `busy_native_does_not_delay_other_suppliers` | native + 1 other | Others answer while native is mid-generation; native recovers after a cancel |
+| `failing_suppliers_do_not_affect_working_ones` | 1 backend | Unreachable Ollama, bad Mistral/Anthropic keys and a missing GGUF, all in flight with working suppliers, fail with their own typed error and break nothing |
+| `context_and_history_do_not_leak_between_suppliers` | 2 backends | Concurrent per-supplier secrets/history never appear in another supplier's answer |
+| `cancelling_one_query_does_not_affect_others` | 1 backend | `Query::cancel` on one query leaves every other query (same or other supplier) untouched |
+| `interleaved_reuse_keeps_answers_correct` | 2 backends | Reused `Query` objects interleaved across suppliers keep answering correctly |
+
+Run just this binary: `cargo test --features anthropic --test interference -- --test-threads=1`.
 
 ---
 

@@ -530,6 +530,15 @@ impl NativeModel {
             model::{params::LlamaModelParams, LlamaModel},
         };
 
+        // llama-cpp-2 only `debug_assert!`s that the file exists, which panics in
+        // debug builds; report it as a normal error in every build.
+        if !config.model_path.is_file() {
+            return Err(ErhLlmError::NativeError(format!(
+                "model file not found: {}",
+                config.model_path.display()
+            )));
+        }
+
         let backend = get_global_backend()?;
         let params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers.try_into().unwrap_or(u32::MAX));
         let inner = LlamaModel::load_from_file(backend, &config.model_path, &params)

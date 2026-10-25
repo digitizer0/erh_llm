@@ -783,6 +783,12 @@ impl Query {
                 *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
                 response.content
             }
+            #[cfg(not(feature = "anthropic"))]
+            LLM::Anthropic(..) => {
+                return Err(ErhLlmError::ConfigError(
+                    "Anthropic support is not compiled in; enable the `anthropic` feature".into(),
+                ));
+            }
             // Add other LLMs here as needed
             _ => return Err(ErhLlmError::ConfigError("LLM backend not supported".into())),
         };
