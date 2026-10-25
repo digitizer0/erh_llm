@@ -31,8 +31,10 @@ pub use embedding::{
     EmbeddingClient, EmbeddingError, EmbeddingProvider,
     LlamaCppConfig, LlamaCppEmbeddingProvider, PoolingStrategy,
 };
-#[cfg(all(feature="embedding",not(feature="native")))]
+#[cfg(feature="embedding")]
 pub use embedding::{OllamaConfig as OllamaEmbeddingConfig, OllamaEmbeddingProvider};
+#[cfg(all(feature="embedding",not(feature="native")))]
+pub use embedding::{EmbeddingClient, EmbeddingError, EmbeddingProvider};
 pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig};
 #[cfg(feature = "native")]
 pub use provider::NativeConfig;
@@ -40,7 +42,6 @@ pub use provider::NativeConfig;
 pub use native::model::LlamaCppConfig as MyLlamaCppConfig;
 
 pub use queue::*;
-#[cfg(not(feature = "native"))]
 pub use ollama::{OllamaProvider};
 pub use ollama::ModelOptions;
 #[cfg(feature="anthropic")]
@@ -144,7 +145,6 @@ impl ChatMessage {
 #[derive(Debug,Clone,PartialEq)]
 pub enum LLM {
     /// A locally hosted Ollama instance. Fields: `(host, port, model_config)`.
-    #[cfg(not(feature = "native"))]
     Ollama(String, u16, ModelConfig),
     /// The MistralAI cloud API. Contains the API key.
     MistralAI(String),
@@ -616,7 +616,6 @@ impl Query {
     /// user turn. History is **not** written by this method.
     async fn send_raw_with_system(&self, system: String, user_query: String) -> Result<String> {
         let resp = match &self.connection {
-            #[cfg(not(feature = "native"))]
             LLM::Ollama(host, port, model) => {
                 let history = self.read_history()?;
                 ollama::ollama_chat_with_system(
@@ -710,7 +709,6 @@ impl Query {
             UserPrompt::Model(model, p) => (p, model),
         };
         let resp = match &self.connection {
-            #[cfg(not(feature = "native"))]
             LLM::Ollama(host, port, model) => {
                 let history = self.read_history()?;
                 ollama::ollama_chat(
@@ -816,7 +814,6 @@ impl Query {
         let history = self.read_history()?;
 
         let resp = match &self.connection {
-            #[cfg(not(feature = "native"))]
             LLM::Ollama(host, port, model) => {
                 ollama::ollama_stream_chat_with_system(
                     host, *port, model, history,

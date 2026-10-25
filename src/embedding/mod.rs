@@ -9,9 +9,7 @@ use log::info;
 use async_trait::async_trait;
 use thiserror::Error;
 
-#[cfg(not(feature="native"))]
 pub mod ollama;
-#[cfg(not(feature="native"))]
 pub use ollama::{OllamaConfig, OllamaEmbeddingProvider};
 
 #[cfg(feature = "native")]

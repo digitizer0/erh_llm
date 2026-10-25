@@ -20,8 +20,7 @@ use crate::ComponentRegistry;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
-const COUNT_TOKENS_URL: &str = "https://api.anthropic.com/v1/messages/count_tokens";
+const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
@@ -240,7 +239,7 @@ pub struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
+    pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
 }
@@ -347,11 +346,36 @@ struct SseError {
 pub struct AnthropicClient {
     api_key: String,
     client: reqwest::Client,
+    base_url: String,
 }
 
 impl AnthropicClient {
+    /// Creates a client for the public Anthropic API.
     pub fn new(api_key: impl Into<String>) -> Self {
-        Self { api_key: api_key.into(), client: reqwest::Client::new() }
+        Self {
+            api_key: api_key.into(),
+            client: reqwest::Client::new(),
+            base_url: DEFAULT_BASE_URL.to_string(),
+        }
+    }
+
+    /// Points the client at another API root (proxy, gateway, mock server).
+    ///
+    /// `base_url` is the scheme+host root without the `/v1/...` path; a
+    /// trailing slash is ignored.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Full URL of the Messages endpoint.
+    fn messages_url(&self) -> String {
+        format!("{}/v1/messages", self.base_url)
+    }
+
+    /// Full URL of the token-counting endpoint.
+    fn count_tokens_url(&self) -> String {
+        format!("{}/v1/messages/count_tokens", self.base_url)
     }
 
     fn base_request(&self, url: &str) -> reqwest::RequestBuilder {
@@ -363,8 +387,8 @@ impl AnthropicClient {
     }
 
     /// Non-streaming chat request.
-    pub async fn send(&self, request: &ChatRequest) -> Result<ChatResponse, AnthropicApiError> {
-        let resp = self.base_request(MESSAGES_URL).json(request).send().await?;
+    pub async fn send(&self, request: &ChatRequest) -> std::result::Result<ChatResponse, AnthropicApiError> {
+        let resp = self.base_request(&self.messages_url()).json(request).send().await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -379,7 +403,7 @@ impl AnthropicClient {
         &self,
         request: &ChatRequest,
         mut on_chunk: impl FnMut(String) + Send,
-    ) -> Result<StreamResult, AnthropicApiError> {
+    ) -> std::result::Result<StreamResult, AnthropicApiError> {
         use tokio::io::AsyncBufReadExt;
         use tokio_util::io::StreamReader;
         use futures::TryStreamExt;
@@ -387,7 +411,7 @@ impl AnthropicClient {
         let mut req = request.clone();
         req.stream = Some(true);
 
-        let resp = self.base_request(MESSAGES_URL).json(&req).send().await?;
+        let resp = self.base_request(&self.messages_url()).json(&req).send().await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -439,11 +463,11 @@ impl AnthropicClient {
     }
 
     /// Count tokens for a request without sending it.
-    pub async fn count_tokens(&self, request: &ChatRequest) -> Result<u32, AnthropicApiError> {
+    pub async fn count_tokens(&self, request: &ChatRequest) -> std::result::Result<u32, AnthropicApiError> {
         #[derive(Deserialize)]
         struct CountResponse { input_tokens: u32 }
 
-        let resp = self.base_request(COUNT_TOKENS_URL).json(request).send().await?;
+        let resp = self.base_request(&self.count_tokens_url()).json(request).send().await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -588,7 +612,21 @@ pub async fn anthropic_chat(
     thinking_budget: Option<u32>,
     #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
 ) -> Result<String> {
-    let client = AnthropicClient::new(api_key);
+    anthropic_chat_via(
+        AnthropicClient::new(api_key), model, history, user_text, thinking_budget,
+        #[cfg(feature = "tools")] components,
+    ).await
+}
+
+/// [`anthropic_chat`] on a caller-supplied client (custom base URL).
+pub(crate) async fn anthropic_chat_via(
+    client: AnthropicClient,
+    model: &ModelConfig,
+    history: Vec<ErhChatMessage>,
+    user_text: String,
+    thinking_budget: Option<u32>,
+    #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
+) -> Result<String> {
 
     let mut messages = build_history_messages(history);
     messages.push(ApiMessage::user_text(&user_text));
@@ -639,7 +677,25 @@ pub async fn anthropic_chat_with_system(
     cache_system: bool,
     #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
 ) -> Result<String> {
-    let client = AnthropicClient::new(api_key);
+    anthropic_chat_with_system_via(
+        AnthropicClient::new(api_key), model, history, system, user_query,
+        thinking_budget, cache_system,
+        #[cfg(feature = "tools")] components,
+    ).await
+}
+
+/// [`anthropic_chat_with_system`] on a caller-supplied client (custom base URL).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn anthropic_chat_with_system_via(
+    client: AnthropicClient,
+    model: &ModelConfig,
+    history: Vec<ErhChatMessage>,
+    system: String,
+    user_query: String,
+    thinking_budget: Option<u32>,
+    cache_system: bool,
+    #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
+) -> Result<String> {
 
     let system_block = if cache_system {
         SystemBlock::cached(&system)
@@ -701,14 +757,32 @@ pub struct AnthropicOptions {
 #[derive(Debug, Clone)]
 pub struct AnthropicProvider {
     api_key: String,
+    base_url: Option<String>,
 }
 
 impl AnthropicProvider {
-    pub fn new(config: AnthropicConfig) -> Self { Self { api_key: config.api_key } }
-    pub fn with_api_key(api_key: impl Into<String>) -> Self { Self { api_key: api_key.into() } }
+    /// Creates a provider from `config`, honouring `config.base_url`.
+    pub fn new(config: AnthropicConfig) -> Self {
+        Self { api_key: config.api_key, base_url: config.base_url }
+    }
+    pub fn with_api_key(api_key: impl Into<String>) -> Self {
+        Self { api_key: api_key.into(), base_url: None }
+    }
+
+    /// Points the provider at another API root (proxy, gateway, mock server).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
 
     /// Expose the underlying client for advanced use (streaming, token counting, etc.).
-    pub fn client(&self) -> AnthropicClient { AnthropicClient::new(&self.api_key) }
+    pub fn client(&self) -> AnthropicClient {
+        let client = AnthropicClient::new(&self.api_key);
+        match &self.base_url {
+            Some(url) => client.with_base_url(url.clone()),
+            None => client,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -729,8 +803,8 @@ impl LlmProvider for AnthropicProvider {
         user_text: String,
         #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
     ) -> Result<String> {
-        anthropic_chat(
-            &self.api_key,
+        anthropic_chat_via(
+            self.client(),
             model,
             history,
             user_text,
@@ -750,8 +824,8 @@ impl LlmProvider for AnthropicProvider {
         user_query: String,
         #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
     ) -> Result<String> {
-        anthropic_chat_with_system(
-            &self.api_key,
+        anthropic_chat_with_system_via(
+            self.client(),
             model,
             history,
             system,

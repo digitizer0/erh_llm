@@ -399,6 +399,8 @@ pub struct MistralProvider {
     api_key: String,
     /// Default model ID, e.g. `"mistral-medium-latest"`.
     default_model: String,
+    /// API root override (proxy, gateway, mock server); `None` = public API.
+    base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -409,19 +411,36 @@ pub struct MistralOptions {
 }
 
 impl MistralProvider {
+    /// Creates a provider from `config`, honouring `config.base_url`.
     pub fn new(config: MistralConfig) -> Self {
-        Self { api_key: config.api_key, default_model: "mistral-medium-latest".into() }
+        Self {
+            api_key: config.api_key,
+            default_model: "mistral-medium-latest".into(),
+            base_url: config.base_url,
+        }
     }
 
     pub fn with_api_key(api_key: String) -> Self {
-        Self { api_key, default_model: "mistral-medium-latest".into() }
+        Self { api_key, default_model: "mistral-medium-latest".into(), base_url: None }
+    }
+
+    /// Points the provider at another API root, e.g. `http://host/v1`.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
     }
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = model.into(); self
     }
 
-    fn client(&self) -> MistralClient { MistralClient::new(&self.api_key) }
+    fn client(&self) -> MistralClient {
+        let client = MistralClient::new(&self.api_key);
+        match &self.base_url {
+            Some(url) => client.with_base_url(url.trim_end_matches('/')),
+            None => client,
+        }
+    }
 
     fn model_id<'a>(&'a self, cfg: &'a ModelConfig) -> &'a str {
         if cfg.model.is_empty() { &self.default_model } else { &cfg.model }
