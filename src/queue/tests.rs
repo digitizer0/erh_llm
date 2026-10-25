@@ -78,14 +78,11 @@ async fn test_query_router_embedding_bypass() {
 async fn test_query_router_native_routing() {
     // Create a native queue
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
     let mut native_queue = NativeQueue::new(
         NativeQueueConfig {
             capacity: 10,
-            model_cache_ttl: Duration::from_secs(300),
             default_timeout: Duration::from_secs(30),
         },
-        model_cache,
         event_handler.clone(),
     );
     native_queue.start();
@@ -176,14 +173,11 @@ async fn test_query_router_fallback() {
 async fn test_query_router_priority_bypass() {
     // Create a router with a native queue
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
     let mut native_queue = NativeQueue::new(
         NativeQueueConfig {
             capacity: 10,
-            model_cache_ttl: Duration::from_secs(300),
             default_timeout: Duration::from_secs(30),
         },
-        model_cache,
         event_handler.clone(),
     );
     native_queue.start();
@@ -301,14 +295,12 @@ async fn test_rate_limited_queue_priority() {
 #[tokio::test]
 async fn test_native_queue_capacity() {
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
     let config = NativeQueueConfig {
         capacity: 2,
-        model_cache_ttl: Duration::from_secs(300),
         default_timeout: Duration::from_secs(1),
     };
 
-    let mut queue = NativeQueue::new(config, model_cache, event_handler.clone());
+    let mut queue = NativeQueue::new(config, event_handler.clone());
     queue.start();
 
     // Fill the queue to capacity
@@ -344,7 +336,6 @@ async fn test_native_queue_capacity() {
 #[tokio::test]
 async fn test_native_queue_timeout() {
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
 
     // Create a mock operation that hangs
     struct SlowOperation {
@@ -369,11 +360,10 @@ async fn test_native_queue_timeout() {
 
     let config = NativeQueueConfig {
         capacity: 10,
-        model_cache_ttl: Duration::from_secs(300),
         default_timeout: Duration::from_millis(500), // Short timeout
     };
 
-    let mut queue = NativeQueue::new(config, model_cache, event_handler.clone());
+    let mut queue = NativeQueue::new(config, event_handler.clone());
     queue.start();
 
     let operation = SlowOperation {
@@ -407,10 +397,9 @@ async fn test_native_queue_timeout() {
 #[tokio::test]
 async fn test_native_queue_shutdown() {
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
     let config = NativeQueueConfig::default();
 
-    let mut queue = NativeQueue::new(config, model_cache, event_handler.clone());
+    let mut queue = NativeQueue::new(config, event_handler.clone());
     queue.start();
 
     // Queue should be running
@@ -544,16 +533,13 @@ async fn test_rate_limited_queue_shutdown() {
 #[tokio::test]
 async fn test_query_router_queue_full() {
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
 
     // Create a small capacity queue
     let mut native_queue = NativeQueue::new(
         NativeQueueConfig {
             capacity: 1,
-            model_cache_ttl: Duration::from_secs(300),
             default_timeout: Duration::from_secs(10), // Long timeout to keep operation in flight
         },
-        model_cache,
         event_handler.clone(),
     );
     native_queue.start();
@@ -614,14 +600,11 @@ async fn test_query_router_queue_full() {
 #[tokio::test]
 async fn test_query_router_error_propagation() {
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
     let mut native_queue = NativeQueue::new(
         NativeQueueConfig {
             capacity: 10,
-            model_cache_ttl: Duration::from_secs(300),
             default_timeout: Duration::from_secs(1),
         },
-        model_cache,
         event_handler.clone(),
     );
     native_queue.start();
@@ -678,7 +661,7 @@ async fn test_queue_manager_disabled_queues() {
         native: super::types::NativeQueueConfig {
             enabled: false,
             capacity: 10,
-            model_cache_ttl: 300,
+            timeout_secs: 30,
         },
         ollama: super::types::ExternalApiQueueConfig {
             enabled: false,
@@ -711,14 +694,12 @@ async fn test_queue_manager_disabled_queues() {
 #[tokio::test]
 async fn test_concurrent_enqueue() {
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
     let config = NativeQueueConfig {
         capacity: 100,
-        model_cache_ttl: Duration::from_secs(300),
         default_timeout: Duration::from_secs(1),
     };
 
-    let mut queue = NativeQueue::new(config, model_cache, event_handler.clone());
+    let mut queue = NativeQueue::new(config, event_handler.clone());
     queue.start();
 
     // Spawn multiple tasks to enqueue operations concurrently
@@ -756,10 +737,9 @@ async fn test_concurrent_enqueue() {
 #[tokio::test]
 async fn test_queue_statistics() {
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
     let config = NativeQueueConfig::default();
 
-    let mut queue = NativeQueue::new(config, model_cache, event_handler.clone());
+    let mut queue = NativeQueue::new(config, event_handler.clone());
     queue.start();
 
     // Initial stats should be zero
@@ -1252,4 +1232,140 @@ async fn test_ollama_requests_overlap_up_to_the_cap() {
         took >= Duration::from_millis(550) && took < Duration::from_millis(1000),
         "expected ~600 ms with 2 slots, took {took:?}"
     );
+}
+
+// ── NativeQueue: one model, one turn at a time ───────────────────────────────
+
+/// Builds and starts a native queue.
+fn started_native(capacity: usize, timeout: Duration) -> NativeQueue {
+    let mut queue = NativeQueue::new(
+        NativeQueueConfig { capacity, default_timeout: timeout },
+        Arc::new(LoggingEventHandler),
+    );
+    queue.start();
+    queue
+}
+
+/// Submits `op` to a native queue and returns the receiver for its result.
+async fn submit_native(
+    queue: &NativeQueue,
+    op: impl QueueableOperation + 'static,
+) -> tokio::sync::oneshot::Receiver<crate::errors::Result<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    queue
+        .enqueue(super::native_queue::QueuedRequest {
+            metadata: op.metadata().clone(),
+            operation: Box::new(op),
+            response_tx: tx,
+        })
+        .await
+        .unwrap();
+    rx
+}
+
+/// The local model serves strictly one request at a time, however many are queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_native_queue_never_runs_two_at_once() {
+    let queue = started_native(100, Duration::from_secs(30));
+    let started = std::time::Instant::now();
+
+    let mut done = Vec::new();
+    for _ in 0..4 {
+        done.push(submit_native(&queue, SlowOperation::new("native", Duration::from_millis(200))).await);
+    }
+    for rx in done {
+        rx.await.unwrap().unwrap();
+    }
+    // Strictly serial: 4 x 200 ms. Overlap would finish in ~200 ms.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(750), "native requests overlapped: {took:?}");
+    assert!(took < Duration::from_millis(1500), "native queue is too slow: {took:?}");
+}
+
+/// Shutdown must answer waiting requests (the old queue dropped them silently).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_native_queue_shutdown_cancels_waiting_requests() {
+    let mut queue = started_native(100, Duration::from_secs(30));
+
+    let running = submit_native(&queue, SlowOperation::new("native", Duration::from_millis(300))).await;
+    tokio::time::sleep(Duration::from_millis(50)).await; // let it start
+    let waiting = submit_native(&queue, SlowOperation::new("native", Duration::from_millis(1))).await;
+
+    queue.shutdown().await;
+
+    // The request already running finishes normally...
+    assert_eq!(running.await.unwrap().unwrap(), "native");
+    // ...and the one still waiting is told it was cancelled, not left hanging.
+    let answer = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("waiting request was left hanging by shutdown")
+        .unwrap();
+    assert!(matches!(answer, Err(crate::errors::ErhLlmError::Cancelled)), "{answer:?}");
+    assert_eq!(queue.stats().await.cancelled, 1);
+    assert_eq!(queue.stats().await.pending, 0);
+}
+
+/// Capacity counts waiting requests exactly: the running one does not use a slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_native_queue_capacity_counts_waiting_requests() {
+    let queue = started_native(2, Duration::from_secs(30));
+
+    let _running = submit_native(&queue, SlowOperation::new("native", Duration::from_millis(500))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _w1 = submit_native(&queue, SlowOperation::new("native", Duration::from_millis(1))).await;
+    let _w2 = submit_native(&queue, SlowOperation::new("native", Duration::from_millis(1))).await;
+
+    let op = SlowOperation::new("native", Duration::from_millis(1));
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let result = queue
+        .enqueue(super::native_queue::QueuedRequest {
+            metadata: op.metadata().clone(),
+            operation: Box::new(op),
+            response_tx: tx,
+        })
+        .await;
+    assert!(matches!(result, Err(crate::errors::ErhLlmError::QueueFull)), "{result:?}");
+    assert_eq!(queue.stats().await.pending, 2);
+}
+
+/// Interactive (lower number) requests go before batch ones, FIFO among equals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_native_queue_serves_by_priority() {
+    let queue = started_native(100, Duration::from_secs(30));
+
+    // The first request occupies the model; the rest queue behind it.
+    let first = submit_native(&queue, SlowOperation::new("native", Duration::from_millis(200))).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut waiters = Vec::new();
+    for (name, priority) in [("batch-a", Some(9)), ("batch-b", Some(9)), ("interactive", Some(1))] {
+        let mut op = SlowOperation::new("native", Duration::from_millis(1));
+        op.metadata.priority = priority;
+        op.label = Some(name.to_string());
+        op.order = Some(Arc::clone(&order));
+        waiters.push(submit_native(&queue, op).await);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    first.await.unwrap().unwrap();
+    for rx in waiters {
+        rx.await.unwrap().unwrap();
+    }
+    assert_eq!(*order.lock().unwrap(), ["interactive", "batch-a", "batch-b"]);
+}
+
+/// A timed-out request is reported as such and does not wedge the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_native_queue_timeout_does_not_wedge_the_queue() {
+    let queue = started_native(100, Duration::from_millis(150));
+
+    let stuck = submit_native(&queue, SlowOperation::new("native", Duration::from_secs(10))).await;
+    let next = submit_native(&queue, SlowOperation::new("native", Duration::from_millis(1))).await;
+
+    let err = stuck.await.unwrap().expect_err("must time out");
+    assert!(matches!(err, crate::errors::ErhLlmError::TimeoutError(_)), "{err:?}");
+    assert_eq!(next.await.unwrap().unwrap(), "native", "queue stayed usable after a timeout");
+
+    let stats = queue.stats().await;
+    assert_eq!((stats.timed_out, stats.failed, stats.completed), (1, 1, 1), "{stats:?}");
 }

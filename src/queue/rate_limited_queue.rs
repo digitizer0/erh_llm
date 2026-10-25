@@ -344,8 +344,8 @@ async fn run_request(
     let succeeded = result.is_ok();
     let failure = result.as_ref().err().map(ToString::to_string);
 
-    let _ = request.response_tx.send(result);
-
+    // Record the outcome BEFORE answering, so a caller that reads the stats the
+    // moment its answer arrives always sees them up to date.
     {
         let mut stats = shared.stats.write().await;
         stats.in_flight = stats.in_flight.saturating_sub(1);
@@ -358,6 +358,8 @@ async fn run_request(
             }
         }
     }
+
+    let _ = request.response_tx.send(result);
 
     shared.event_handler.handle_event(if succeeded {
         QueueEvent::Completed {

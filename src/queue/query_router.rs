@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::types::*;
-use super::native_queue::{NativeQueue, QueueableOperation, QueuedRequest as NativeQueuedRequest};
-use super::rate_limited_queue::{RateLimitedQueue, QueuedRequest as ApiQueuedRequest};
+use super::native_queue::{NativeQueue, QueueableOperation};
+use super::rate_limited_queue::{QueuedRequest, RateLimitedQueue};
 
 /// Query router that directs operations to appropriate queues
 pub struct QueryRouter {
@@ -85,7 +85,7 @@ impl QueryRouter {
     ) -> crate::errors::Result<String> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
-        let request = NativeQueuedRequest {
+        let request = QueuedRequest {
             metadata: operation.metadata().clone(),
             operation: Box::new(operation),
             response_tx,
@@ -107,7 +107,7 @@ impl QueryRouter {
     ) -> crate::errors::Result<String> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
-        let request = ApiQueuedRequest {
+        let request = QueuedRequest {
             metadata: operation.metadata().clone(),
             operation: Box::new(operation),
             response_tx,

@@ -40,8 +40,8 @@ pub struct NativeQueueConfig {
     pub enabled: bool,
     /// Maximum capacity of the queue
     pub capacity: usize,
-    /// Model cache TTL in seconds
-    pub model_cache_ttl: u64,
+    /// Timeout in seconds for each request once it starts running
+    pub timeout_secs: u64,
 }
 
 impl Default for NativeQueueConfig {
@@ -49,7 +49,7 @@ impl Default for NativeQueueConfig {
         Self {
             enabled: true,
             capacity: 10,
-            model_cache_ttl: 300,
+            timeout_secs: 30,
         }
     }
 }

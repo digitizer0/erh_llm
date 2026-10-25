@@ -1,26 +1,31 @@
 //! Native queue implementation for LLM models
 //!
-//! This queue ensures that only one LLM model can be used simultaneously
-//! for native providers, which have strict GPU/CPU resource constraints.
+//! The local model is the one resource that genuinely cannot be shared: it
+//! lives on one GPU/CPU and can generate for one request at a time. This queue
+//! therefore runs a single request at a time and applies no rate limit.
+//!
+//! It is a thin wrapper over [`RateLimitedQueue`] configured for exactly that
+//! (unlimited rate, one slot), so it behaves like every other provider queue:
+//! priority then arrival order, a hard capacity (`QueueFull`), per-request
+//! timeouts, accurate statistics, and a `shutdown` that answers every waiting
+//! request instead of leaving it hanging.
 
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, Semaphore};
-use tokio::task::JoinHandle;
-
 
 use crate::errors::Result;
-use crate::native::model_cache::ModelCache;
 
+use super::rate_limited_queue::{RateLimitConfig, RateLimitedQueue};
 use super::types::*;
+
+/// A queued request that can be executed (shared by all provider queues).
+pub use super::rate_limited_queue::QueuedRequest;
 
 /// Configuration for the native queue
 #[derive(Debug, Clone)]
 pub struct NativeQueueConfig {
-    /// Maximum queue capacity
+    /// Maximum number of waiting requests
     pub capacity: usize,
-    /// Model cache TTL (time-to-live)
-    pub model_cache_ttl: std::time::Duration,
-    /// Default timeout for queue operations
+    /// Timeout for each operation once it starts running
     pub default_timeout: std::time::Duration,
 }
 
@@ -28,17 +33,9 @@ impl Default for NativeQueueConfig {
     fn default() -> Self {
         Self {
             capacity: 100,
-            model_cache_ttl: std::time::Duration::from_secs(300), // 5 minutes
             default_timeout: std::time::Duration::from_secs(30),
         }
     }
-}
-
-/// A queued request that can be executed
-pub struct QueuedRequest {
-    pub metadata: OperationMetadata,
-    pub operation: Box<dyn QueueableOperation>,
-    pub response_tx: tokio::sync::oneshot::Sender<Result<String>>,
 }
 
 /// Trait for operations that can be queued
@@ -56,158 +53,45 @@ pub trait QueueableOperation: Send + Sync {
     fn operation_type(&self) -> OperationType;
 }
 
-/// Native queue implementation that ensures single-model access
+/// Single-slot queue for the local model: one request at a time, no rate limit.
 pub struct NativeQueue {
-    /// Channel for sending requests
-    sender: mpsc::Sender<QueuedRequest>,
-    /// Receiver for processing requests
-    receiver: Arc<Mutex<mpsc::Receiver<QueuedRequest>>>,
-    /// Semaphore to ensure only one model is used at a time
-    semaphore: Arc<Semaphore>,
-    /// Model cache for reusing loaded models
-    model_cache: Arc<ModelCache>,
-    /// Queue statistics
-    stats: Arc<tokio::sync::RwLock<QueueStats>>,
-    /// Event handler for observability
-    event_handler: Arc<dyn QueueEventHandler>,
-    /// Configuration
-    config: NativeQueueConfig,
-    /// Worker task handle
-    worker_handle: Option<JoinHandle<()>>,
+    inner: RateLimitedQueue,
 }
 
 impl NativeQueue {
-    /// Create a new native queue
-    pub fn new(
-        config: NativeQueueConfig,
-        model_cache: Arc<ModelCache>,
-        event_handler: Arc<dyn QueueEventHandler>,
-    ) -> Self {
-        let (sender, receiver) = mpsc::channel(config.capacity);
-        let semaphore = Arc::new(Semaphore::new(1)); // Only one model at a time
-
-        Self {
-            sender,
-            receiver: Arc::new(Mutex::new(receiver)),
-            semaphore,
-            model_cache,
-            stats: Arc::new(tokio::sync::RwLock::new(QueueStats::default())),
+    /// Create a new native queue. Call [`NativeQueue::start`] to begin serving.
+    pub fn new(config: NativeQueueConfig, event_handler: Arc<dyn QueueEventHandler>) -> Self {
+        let inner = RateLimitedQueue::new(
+            RateLimitConfig {
+                requests_per_minute: 0, // unlimited: only the model is the bottleneck
+                burst_size: 1,
+                capacity: config.capacity,
+                default_timeout: config.default_timeout,
+                max_concurrent: 1, // one model, one turn at a time
+            },
             event_handler,
-            config,
-            worker_handle: None,
-        }
+        );
+        Self { inner }
     }
 
-    /// Start the queue worker
+    /// Start serving requests. Calling it again has no effect.
     pub fn start(&mut self) {
-        let receiver = self.receiver.clone();
-        let semaphore = self.semaphore.clone();
-        let _model_cache = self.model_cache.clone();
-        let stats = self.stats.clone();
-        let event_handler = self.event_handler.clone();
-        let config = self.config.clone();
-
-        self.worker_handle = Some(tokio::spawn(async move {
-            let mut receiver = receiver.lock().await;
-
-            while let Some(request) = receiver.recv().await {
-                let request_id = request.metadata.request_id;
-                let _provider = request.metadata.provider.clone();
-
-                // Update stats - request is now in flight
-                {
-                    let mut stats = stats.write().await;
-                    stats.pending -= 1;
-                    stats.in_flight += 1;
-                }
-
-                // Record start time
-                let start_time = std::time::Instant::now();
-                if let Some(enqueued_at) = request.metadata.enqueued_at {
-                    event_handler.handle_event(QueueEvent::Started {
-                        request_id,
-                        wait_time_ms: start_time.duration_since(enqueued_at).as_millis() as u64,
-                    });
-                }
-
-                // Acquire semaphore to ensure single-model access
-                let _permit = semaphore.acquire().await;
-
-                // Execute the operation with timeout
-                let result = tokio::time::timeout(
-                    config.default_timeout,
-                    request.operation.execute()
-                ).await;
-
-                // Check if operation was successful before consuming result
-                let operation_succeeded = matches!(result, Ok(Ok(_)));
-
-                // Determine the result to send back
-                let send_result = match result {
-                    Ok(Ok(response)) => Ok(response),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err(crate::errors::ErhLlmError::TimeoutError(
-                        "Queue operation timed out".into()
-                    )),
-                };
-
-                // Send the response back
-                let _ = request.response_tx.send(send_result);
-
-                // Update stats - request completed
-                {
-                    let mut stats = stats.write().await;
-                    stats.in_flight -= 1;
-                    if operation_succeeded {
-                        stats.completed += 1;
-                    } else {
-                        stats.failed += 1;
-                    }
-                }
-
-                event_handler.handle_event(QueueEvent::Completed {
-                    request_id,
-                    execution_time_ms: start_time.elapsed().as_millis() as u64,
-                });
-            }
-        }));
+        self.inner.start();
     }
 
-    /// Enqueue a request
-    pub async fn enqueue(&self, mut request: QueuedRequest) -> Result<()> {
-        // Check if queue is full
-        if self.sender.capacity() == 0 {
-            self.event_handler.handle_event(QueueEvent::QueueFull {
-                provider: request.metadata.provider.clone(),
-                capacity: self.config.capacity,
-            });
-            return Err(crate::errors::ErhLlmError::QueueFull);
-        }
-
-        // Update metadata with enqueue time
-        request.metadata.enqueued_at = Some(std::time::Instant::now());
-
-        // Update stats - new pending request
-        {
-            let mut stats = self.stats.write().await;
-            stats.pending += 1;
-        }
-
-        // Send the request
-        self.sender.send(request).await
-            .map_err(|_| crate::errors::ErhLlmError::QueueError("Failed to send request to queue".into()))
+    /// Enqueue a request; fails with `QueueFull` when `capacity` are waiting.
+    pub async fn enqueue(&self, request: QueuedRequest) -> Result<()> {
+        self.inner.enqueue(request).await
     }
 
-    /// Get current queue statistics
+    /// Current queue statistics
     pub async fn stats(&self) -> QueueStats {
-        self.stats.read().await.clone()
+        self.inner.stats().await
     }
 
-    /// Shutdown the queue gracefully
+    /// Shut down: waiting requests are answered with `Cancelled`; a request
+    /// already running finishes normally.
     pub async fn shutdown(&mut self) {
-        if let Some(handle) = self.worker_handle.take() {
-            handle.abort();
-            let _ = handle.await;
-        }
+        self.inner.shutdown().await;
     }
 }

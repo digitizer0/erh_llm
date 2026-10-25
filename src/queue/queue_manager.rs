@@ -27,14 +27,11 @@ impl QueueManager {
     ) -> Self {
         // Create queues based on configuration
         let native_queue = if config.native.enabled {
-            let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
             let mut queue = NativeQueue::new(
                 NativeQueueConfig {
                     capacity: config.native.capacity,
-                    model_cache_ttl: std::time::Duration::from_secs(config.native.model_cache_ttl),
-                    default_timeout: std::time::Duration::from_secs(30),
+                    default_timeout: std::time::Duration::from_secs(config.native.timeout_secs),
                 },
-                model_cache,
                 event_handler.clone(),
             );
             queue.start();
