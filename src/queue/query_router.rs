@@ -14,9 +14,9 @@ use super::rate_limited_queue::{RateLimitedQueue, QueuedRequest as ApiQueuedRequ
 pub struct QueryRouter {
     /// Native queue for LLM operations (mandatory for native provider)
     native_queue: Option<Arc<NativeQueue>>,
-    /// Ollama queue (optional client-side queue)
-    ollama_queue: Option<Arc<NativeQueue>>,
-    /// API queues for external providers (Mistral, Anthropic, etc.)
+    /// One rate-limited queue per non-native provider (`ollama`, `mistral`,
+    /// `anthropic`), keyed by provider name. Native is the only provider that
+    /// needs a different queue (one local model, one turn at a time).
     api_queues: HashMap<String, Arc<RateLimitedQueue>>,
 }
 
@@ -24,12 +24,10 @@ impl QueryRouter {
     /// Create a new QueryRouter
     pub fn new(
         native_queue: Option<Arc<NativeQueue>>,
-        ollama_queue: Option<Arc<NativeQueue>>,
         api_queues: HashMap<String, Arc<RateLimitedQueue>>,
     ) -> Self {
         Self {
             native_queue,
-            ollama_queue,
             api_queues,
         }
     }
@@ -55,7 +53,6 @@ impl QueryRouter {
         let provider = operation.metadata().provider.clone();
         match provider.as_str() {
             "native" => self.route_to_native(operation).await,
-            "ollama" => self.route_to_ollama(operation).await,
             _ => self.route_to_api(&provider, operation).await,
         }
     }
@@ -63,16 +60,6 @@ impl QueryRouter {
     /// Route to native queue
     async fn route_to_native(&self, operation: impl QueueableOperation + 'static) -> crate::errors::Result<String> {
         if let Some(queue) = &self.native_queue {
-            self.execute_via_queue(queue, operation).await
-        } else {
-            // Fallback to direct execution if no queue configured
-            operation.execute().await
-        }
-    }
-
-    /// Route to Ollama queue
-    async fn route_to_ollama(&self, operation: impl QueueableOperation + 'static) -> crate::errors::Result<String> {
-        if let Some(queue) = &self.ollama_queue {
             self.execute_via_queue(queue, operation).await
         } else {
             // Fallback to direct execution if no queue configured

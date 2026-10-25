@@ -8,25 +8,28 @@ use uuid::Uuid;
 pub struct ProviderQueueConfig {
     /// Native provider configuration
     pub native: NativeQueueConfig,
-    /// Ollama provider configuration
-    pub ollama: OllamaQueueConfig,
-    /// Default configuration for every external API provider (`mistral`,
-    /// `anthropic`). Each provider still gets its OWN queue built from it.
+    /// Ollama queue limits (see [`ExternalApiQueueConfig::ollama`]). Ollama has
+    /// no rate limit and queues inside its own server, so this is mainly a
+    /// concurrency cap plus priority ordering.
+    pub ollama: ExternalApiQueueConfig,
+    /// Default limits for the cloud API providers (`mistral`, `anthropic`).
+    /// Each provider still gets its OWN queue built from it.
     pub external_api: ExternalApiQueueConfig,
-    /// Per-provider overrides of [`ProviderQueueConfig::external_api`], keyed by
-    /// provider name (`"mistral"`, `"anthropic"`). A provider with no entry
-    /// uses the default; an entry with `enabled: false` bypasses that
-    /// provider's queue only.
+    /// Per-provider overrides keyed by provider name (`"ollama"`, `"mistral"`,
+    /// `"anthropic"`). A provider with no entry uses its default
+    /// ([`ProviderQueueConfig::ollama`] or [`ProviderQueueConfig::external_api`]);
+    /// an entry with `enabled: false` bypasses that provider's queue only.
     pub providers: std::collections::HashMap<String, ExternalApiQueueConfig>,
     /// Embedding provider configuration
     pub embedding: EmbeddingQueueConfig,
 }
 
 impl ProviderQueueConfig {
-    /// The queue configuration for one external API provider: its override if
-    /// present, otherwise the shared default.
-    pub fn external_api_for(&self, provider: &str) -> &ExternalApiQueueConfig {
-        self.providers.get(provider).unwrap_or(&self.external_api)
+    /// The queue limits for one non-native provider: its override if present,
+    /// otherwise the default for its kind (Ollama or cloud API).
+    pub fn limits_for(&self, provider: &str) -> &ExternalApiQueueConfig {
+        let default = if provider == "ollama" { &self.ollama } else { &self.external_api };
+        self.providers.get(provider).unwrap_or(default)
     }
 }
 
@@ -51,28 +54,7 @@ impl Default for NativeQueueConfig {
     }
 }
 
-/// Ollama queue configuration
-#[derive(Debug, Clone)]
-pub struct OllamaQueueConfig {
-    /// Whether the queue is enabled
-    pub enabled: bool,
-    /// Maximum capacity of the queue
-    pub capacity: usize,
-    /// Enable priority queueing
-    pub enable_priority: bool,
-}
-
-impl Default for OllamaQueueConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            capacity: 10,
-            enable_priority: false,
-        }
-    }
-}
-
-/// External API queue configuration
+/// Queue limits for a non-native provider (Ollama or a cloud API).
 #[derive(Debug, Clone)]
 pub struct ExternalApiQueueConfig {
     /// Whether the queue is enabled
@@ -99,6 +81,21 @@ impl Default for ExternalApiQueueConfig {
     }
 }
 
+impl ExternalApiQueueConfig {
+    /// Defaults for Ollama: no rate limit (`0` = unlimited) and two requests
+    /// at a time. The Ollama server queues anything beyond its own
+    /// parallelism, so this only bounds what one client sends at once.
+    pub fn ollama() -> Self {
+        Self {
+            enabled: true,
+            rate_limit_rpm: 0,
+            burst_size: 10,
+            capacity: 100,
+            max_concurrent: 2,
+        }
+    }
+}
+
 /// Embedding queue configuration
 #[derive(Debug, Clone)]
 pub struct EmbeddingQueueConfig {
@@ -121,7 +118,7 @@ impl Default for ProviderQueueConfig {
     fn default() -> Self {
         Self {
             native: NativeQueueConfig::default(),
-            ollama: OllamaQueueConfig::default(),
+            ollama: ExternalApiQueueConfig::ollama(),
             external_api: ExternalApiQueueConfig::default(),
             providers: std::collections::HashMap::new(),
             embedding: EmbeddingQueueConfig::default(),

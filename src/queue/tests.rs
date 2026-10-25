@@ -63,7 +63,7 @@ impl MockOperation {
 #[tokio::test]
 async fn test_query_router_embedding_bypass() {
     // Create a router with no queues
-    let router = QueryRouter::new(None, None, std::collections::HashMap::new());
+    let router = QueryRouter::new(None, std::collections::HashMap::new());
 
     // Create an embedding operation
     let operation = MockOperation::new("native", "embedding_result".to_string(), OperationType::Embedding);
@@ -93,7 +93,6 @@ async fn test_query_router_native_routing() {
     // Create a router with the native queue
     let router = QueryRouter::new(
         Some(Arc::new(native_queue)),
-        None,
         std::collections::HashMap::new(),
     );
 
@@ -110,24 +109,13 @@ async fn test_query_router_native_routing() {
 async fn test_query_router_ollama_routing() {
     // Create an Ollama queue
     let event_handler = Arc::new(LoggingEventHandler);
-    let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
-    let mut ollama_queue = NativeQueue::new(
-        NativeQueueConfig {
-            capacity: 10,
-            model_cache_ttl: Duration::from_secs(300),
-            default_timeout: Duration::from_secs(30),
-        },
-        model_cache,
-        event_handler.clone(),
-    );
+    let mut ollama_queue = RateLimitedQueue::new(RateLimitConfig::default(), event_handler.clone());
     ollama_queue.start();
 
-    // Create a router with the Ollama queue
-    let router = QueryRouter::new(
-        None,
-        Some(Arc::new(ollama_queue)),
-        std::collections::HashMap::new(),
-    );
+    // Ollama is just another provider in the router: a rate-limited queue by name
+    let mut queues = std::collections::HashMap::new();
+    queues.insert("ollama".to_string(), Arc::new(ollama_queue));
+    let router = QueryRouter::new(None, queues);
 
     // Create an Ollama operation
     let operation = MockOperation::new("ollama", "ollama_result".to_string(), OperationType::LlmQuery);
@@ -159,11 +147,7 @@ async fn test_query_router_api_routing() {
     api_queues.insert("mistral".to_string(), Arc::new(mistral_queue));
 
     // Create a router with the API queue
-    let router = QueryRouter::new(
-        None,
-        None,
-        api_queues,
-    );
+    let router = QueryRouter::new(None, api_queues);
 
     // Create a Mistral operation
     let operation = MockOperation::new("mistral", "mistral_result".to_string(), OperationType::LlmQuery);
@@ -177,7 +161,7 @@ async fn test_query_router_api_routing() {
 #[tokio::test]
 async fn test_query_router_fallback() {
     // Create a router with no queues
-    let router = QueryRouter::new(None, None, std::collections::HashMap::new());
+    let router = QueryRouter::new(None, std::collections::HashMap::new());
 
     // Create an operation for an unknown provider
     let operation = MockOperation::new("unknown", "fallback_result".to_string(), OperationType::LlmQuery);
@@ -206,7 +190,6 @@ async fn test_query_router_priority_bypass() {
 
     let router = QueryRouter::new(
         Some(Arc::new(native_queue)),
-        None,
         std::collections::HashMap::new(),
     );
 
@@ -577,7 +560,6 @@ async fn test_query_router_queue_full() {
 
     let router = QueryRouter::new(
         Some(Arc::new(native_queue)),
-        None,
         std::collections::HashMap::new(),
     );
 
@@ -646,7 +628,6 @@ async fn test_query_router_error_propagation() {
 
     let router = QueryRouter::new(
         Some(Arc::new(native_queue)),
-        None,
         std::collections::HashMap::new(),
     );
 
@@ -699,10 +680,9 @@ async fn test_queue_manager_disabled_queues() {
             capacity: 10,
             model_cache_ttl: 300,
         },
-        ollama: super::types::OllamaQueueConfig {
+        ollama: super::types::ExternalApiQueueConfig {
             enabled: false,
-            capacity: 10,
-            enable_priority: false,
+            ..super::types::ExternalApiQueueConfig::ollama()
         },
         external_api: super::types::ExternalApiQueueConfig {
             enabled: false,
@@ -877,8 +857,8 @@ async fn test_provider_override_is_isolated() {
         "mistral".into(),
         ExternalApiQueueConfig { enabled: false, ..ExternalApiQueueConfig::default() },
     );
-    assert!(!config.external_api_for("mistral").enabled);
-    assert!(config.external_api_for("anthropic").enabled);
+    assert!(!config.limits_for("mistral").enabled);
+    assert!(config.limits_for("anthropic").enabled);
 
     let manager = QueueManager::new(config, Arc::new(LoggingEventHandler));
     assert!(manager.api_queue("mistral").is_none(), "disabled provider still has a queue");
@@ -1161,4 +1141,115 @@ async fn test_stats_account_for_every_request() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let s = queue.stats().await;
     assert_eq!((s.pending, s.in_flight, s.completed, s.failed), (0, 0, 6, 0), "{s:?}");
+}
+
+// ── Ollama is an ordinary rate-limited provider ──────────────────────────────
+
+/// Ollama, Mistral and Anthropic each have their own queue; only native differs.
+#[tokio::test]
+async fn test_ollama_has_its_own_rate_limited_queue() {
+    let manager = QueueManager::new(ProviderQueueConfig::default(), Arc::new(LoggingEventHandler));
+    let ollama = manager.api_queue("ollama").expect("ollama queue");
+    let mistral = manager.api_queue("mistral").expect("mistral queue");
+    let anthropic = manager.api_queue("anthropic").expect("anthropic queue");
+    assert!(!Arc::ptr_eq(ollama, mistral));
+    assert!(!Arc::ptr_eq(ollama, anthropic));
+    assert!(!Arc::ptr_eq(mistral, anthropic));
+}
+
+/// Ollama defaults: no rate limit, a small concurrency cap; cloud APIs keep a rate limit.
+#[test]
+fn test_ollama_defaults_differ_from_cloud_only_in_limits() {
+    let config = ProviderQueueConfig::default();
+    let ollama = config.limits_for("ollama");
+    assert_eq!(ollama.rate_limit_rpm, 0, "ollama has no rate limit");
+    assert_eq!(ollama.max_concurrent, 2);
+    assert!(ollama.enabled);
+
+    let mistral = config.limits_for("mistral");
+    assert!(mistral.rate_limit_rpm > 0, "cloud providers are rate limited");
+    assert_eq!(config.limits_for("anthropic").rate_limit_rpm, mistral.rate_limit_rpm);
+}
+
+/// A per-provider override works for Ollama like any other provider.
+#[tokio::test]
+async fn test_ollama_override_and_disable() {
+    let mut config = ProviderQueueConfig::default();
+    config.providers.insert(
+        "ollama".into(),
+        ExternalApiQueueConfig { enabled: false, ..ExternalApiQueueConfig::ollama() },
+    );
+    assert!(!config.limits_for("ollama").enabled);
+    assert!(config.limits_for("mistral").enabled);
+
+    let manager = QueueManager::new(config, Arc::new(LoggingEventHandler));
+    assert!(manager.api_queue("ollama").is_none());
+    assert!(manager.api_queue("mistral").is_some());
+
+    // A disabled provider's queue is bypassed: the operation still runs, directly.
+    let out = manager
+        .execute(SlowOperation::new("ollama", Duration::from_millis(1)))
+        .await
+        .unwrap();
+    assert_eq!(out, "ollama");
+}
+
+/// A backlog on Ollama must not delay a cloud provider, nor the reverse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ollama_backlog_does_not_delay_cloud_providers() {
+    // One Ollama slot, so its backlog is strictly serial: 4 x 400 ms = 1.6 s.
+    let mut config = ProviderQueueConfig::default();
+    config.providers.insert(
+        "ollama".into(),
+        ExternalApiQueueConfig { max_concurrent: 1, ..ExternalApiQueueConfig::ollama() },
+    );
+    let manager = Arc::new(QueueManager::new(config, Arc::new(LoggingEventHandler)));
+    let slow = Duration::from_millis(400);
+
+    let mut ollama = Vec::new();
+    for _ in 0..4 {
+        let m = Arc::clone(&manager);
+        ollama.push(tokio::spawn(async move {
+            m.execute(SlowOperation::new("ollama", slow)).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    for provider in ["mistral", "anthropic"] {
+        let started = std::time::Instant::now();
+        let out = manager.execute(SlowOperation::new(provider, slow)).await.unwrap();
+        assert_eq!(out, provider);
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "{provider} waited behind ollama's backlog: {:?}",
+            started.elapsed()
+        );
+    }
+    for handle in ollama {
+        assert_eq!(handle.await.unwrap().unwrap(), "ollama");
+    }
+}
+
+/// Ollama requests overlap up to its cap instead of running one by one
+/// (the old Ollama queue was strictly serial).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ollama_requests_overlap_up_to_the_cap() {
+    let manager = Arc::new(QueueManager::new(ProviderQueueConfig::default(), Arc::new(LoggingEventHandler)));
+    let started = std::time::Instant::now();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let m = Arc::clone(&manager);
+        tasks.push(tokio::spawn(async move {
+            m.execute(SlowOperation::new("ollama", Duration::from_millis(300))).await
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    // 4 x 300 ms with 2 slots: ~600 ms (serial would be ~1200 ms).
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(550) && took < Duration::from_millis(1000),
+        "expected ~600 ms with 2 slots, took {took:?}"
+    );
 }

@@ -9,8 +9,9 @@ use super::query_router::QueryRouter;
 use super::rate_limited_queue::RateLimitedQueue;
 use super::types::{QueueEventHandler, ProviderQueueConfig};
 
-/// External API providers that each get their own queue.
-const EXTERNAL_API_PROVIDERS: [&str; 2] = ["mistral", "anthropic"];
+/// Non-native providers; each gets its own [`RateLimitedQueue`]. Native is the
+/// only provider with a different queue (one local model, one turn at a time).
+const EXTERNAL_API_PROVIDERS: [&str; 3] = ["ollama", "mistral", "anthropic"];
 
 /// Queue manager that handles routing of operations to appropriate queues
 pub struct QueueManager {
@@ -42,29 +43,12 @@ impl QueueManager {
             None
         };
 
-        let ollama_queue = if config.ollama.enabled {
-            let model_cache = Arc::new(crate::native::model_cache::ModelCache::new());
-            let mut queue = NativeQueue::new(
-                NativeQueueConfig {
-                    capacity: config.ollama.capacity,
-                    model_cache_ttl: std::time::Duration::from_secs(300),
-                    default_timeout: std::time::Duration::from_secs(30),
-                },
-                model_cache,
-                event_handler.clone(),
-            );
-            queue.start();
-            Some(Arc::new(queue))
-        } else {
-            None
-        };
-
-        // Create one API queue PER external provider. They must not share a
-        // queue: each provider has its own account limits, and a shared queue
-        // would make one provider's backlog delay another's requests.
+        // One rate-limited queue PER non-native provider. They must not share a
+        // queue: each provider has its own limits, and a shared queue would make
+        // one provider's backlog delay another's requests.
         let mut api_queues = HashMap::new();
         for provider in EXTERNAL_API_PROVIDERS {
-            let provider_config = config.external_api_for(provider);
+            let provider_config = config.limits_for(provider);
             if !provider_config.enabled {
                 continue;
             }
@@ -81,7 +65,7 @@ impl QueueManager {
             api_queues.insert((*provider).to_string(), Arc::new(queue));
         }
 
-        let router = QueryRouter::new(native_queue, ollama_queue, api_queues);
+        let router = QueryRouter::new(native_queue, api_queues);
 
         Self { router, event_handler }
     }
@@ -104,7 +88,7 @@ impl QueueManager {
         operation.await
     }
 
-    /// The queue serving one external API provider (`"mistral"`, `"anthropic"`),
+    /// The queue serving one non-native provider (`"ollama"`, `"mistral"`, `"anthropic"`),
     /// or `None` if that provider's queue is disabled.
     pub fn api_queue(&self, provider: &str) -> Option<&Arc<RateLimitedQueue>> {
         self.router.api_queue(provider)

@@ -45,8 +45,8 @@ ERH_TEST_ANTHROPIC_MODEL=claude-haiku-4-5       # optional
 
 ### Rate limits, retries and queues
 
-* Each supplier has its **own** limiter; nothing is shared. Native serializes through the global generation gate (one GPU, one model); Ollama queues in the Ollama server; Mistral and Anthropic answer 429/503/529 when throttled, so their clients retry **inside the provider** (`RetryPolicy`: 3 retries, 1 s doubling to 30 s, honours `Retry-After`; `with_retry(RetryPolicy::none())` disables it). Auth errors (401/403) are never retried.
-* `QueueManager` builds a separate queue per external provider (`mistral`, `anthropic`); override one with `ProviderQueueConfig::providers`.
+* Each supplier has its **own** limiter; nothing is shared. Native serializes through the global generation gate (one GPU, one model) and is the only provider with a different queue type (`NativeQueue`); Ollama, Mistral and Anthropic all use the same `RateLimitedQueue`, one instance each (Ollama: no rate limit, 2 at a time, since its server also queues); Mistral and Anthropic answer 429/503/529 when throttled, so their clients retry **inside the provider** (`RetryPolicy`: 3 retries, 1 s doubling to 30 s, honours `Retry-After`; `with_retry(RetryPolicy::none())` disables it). Auth errors (401/403) are never retried.
+* `QueueManager` builds a separate queue per non-native provider (`ollama`, `mistral`, `anthropic`); override one with `ProviderQueueConfig::providers`.
 * Each external-API queue is a real **token bucket plus concurrency cap**: `rate_limit_rpm` is the sustained start rate (`0` = unlimited), `burst_size` how many may start back-to-back after idle, `max_concurrent` how many run at once (default 4). Waiting requests are served by priority, then arrival order; a full queue rejects with `QueueFull`; `shutdown()` answers waiting requests with `Cancelled`.
 * `ERH_TEST_BURST=<n>` (e.g. `15`) enables `cloud_burst_is_absorbed_and_isolated`, which fires `n` concurrent requests at each cloud provider (real API calls) and checks they all succeed while Ollama is unaffected.
 ### No-interference tests (`tests/interference/`)
