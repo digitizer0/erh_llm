@@ -112,10 +112,20 @@ pub enum ContentBlock {
         tool_use_id: String,
         content: String,
     },
-    /// Extended thinking block (claude-3-7-sonnet+).
-    Thinking { thinking: String },
+    /// Extended thinking block (claude-3-7-sonnet+). The `signature` must be
+    /// echoed back unchanged when the block is replayed in a tool loop.
+    Thinking {
+        thinking: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
     /// Redacted thinking block (opaque).
     RedactedThinking { data: String },
+    /// Any block type this client does not model (server tool use, search
+    /// results, ...). Parsed so the rest of the response survives; dropped
+    /// when the assistant turn is echoed back (see [`ContentBlock::is_known`]).
+    #[serde(other)]
+    Unknown,
 }
 
 impl ContentBlock {
@@ -146,7 +156,11 @@ impl ContentBlock {
     }
     /// Returns the thinking if this is a Thinking block.
     pub fn as_thinking(&self) -> Option<&str> {
-        if let Self::Thinking { thinking } = self { Some(thinking) } else { None }
+        if let Self::Thinking { thinking, .. } = self { Some(thinking) } else { None }
+    }
+    /// Returns false for [`ContentBlock::Unknown`], which cannot be sent back.
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown)
     }
 }
 
@@ -237,9 +251,13 @@ pub struct ChatRequest {
     pub system: Option<Vec<SystemBlock>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolDef>>,
+    /// Extended thinking; only sent when a caller sets a budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Never sent: current Claude models reject or ignore sampling knobs
+    /// (`temperature`/`top_p`/`top_k`), so this is kept only for callers that
+    /// read it and is skipped on the wire.
+    #[serde(skip_serializing)]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
@@ -300,6 +318,9 @@ enum SseEvent {
     MessageDelta { delta: SseMessageDelta, usage: Option<SseDeltaUsage> },
     MessageStop,
     Error { error: SseError },
+    /// Event types added after this client was written.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize, Debug)]
@@ -314,6 +335,9 @@ enum SseContentBlockStart {
     Thinking { thinking: String },
     ToolUse { id: String, name: String },
     RedactedThinking { data: String },
+    /// Block types this client does not model.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize, Debug)]
@@ -323,6 +347,9 @@ enum SseDelta {
     ThinkingDelta { thinking: String },
     InputJsonDelta { partial_json: String },
     SignatureDelta { signature: String },
+    /// Delta types this client does not model (e.g. citations).
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize, Debug)]
@@ -340,6 +367,90 @@ struct SseError {
     #[serde(rename = "type")]
     kind: String,
     message: String,
+}
+
+/// Folds SSE lines of a Messages stream into a [`StreamResult`].
+#[derive(Default)]
+struct StreamAccumulator {
+    text: String,
+    thinking: String,
+    usage: Option<Usage>,
+    stop_reason: Option<String>,
+    stopped: bool,
+}
+
+impl StreamAccumulator {
+    /// Handles one SSE line, forwarding text deltas to `on_chunk`.
+    ///
+    /// * `line` - one raw line of the response body.
+    /// * `on_chunk` - receives each text delta.
+    ///
+    /// Returns `Ok(true)` once the stream is complete (`message_stop`), an
+    /// error for an `error` event or malformed JSON, `Ok(false)` otherwise.
+    fn feed_line(
+        &mut self,
+        line: &str,
+        on_chunk: &mut impl FnMut(String),
+    ) -> std::result::Result<bool, AnthropicApiError> {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else { return Ok(false) };
+        let data = data.trim_start();
+        if data == "[DONE]" {
+            // Not sent by Anthropic; tolerated from proxies as a terminator.
+            self.stopped = true;
+            return Ok(true);
+        }
+        match serde_json::from_str::<SseEvent>(data)? {
+            SseEvent::ContentBlockDelta { delta, .. } => match delta {
+                SseDelta::TextDelta { text: chunk } => {
+                    self.text.push_str(&chunk);
+                    on_chunk(chunk);
+                }
+                SseDelta::ThinkingDelta { thinking: chunk } => self.thinking.push_str(&chunk),
+                _ => {}
+            },
+            SseEvent::MessageStart { message } => self.usage = message.usage,
+            SseEvent::MessageDelta { delta, usage } => {
+                if delta.stop_reason.is_some() {
+                    self.stop_reason = delta.stop_reason;
+                }
+                if let (Some(u), Some(total)) = (usage, self.usage.as_mut()) {
+                    total.output_tokens = u.output_tokens;
+                }
+            }
+            SseEvent::Error { error } => {
+                return Err(AnthropicApiError::Api {
+                    status: 0,
+                    body: format!("{}: {}", error.kind, error.message),
+                });
+            }
+            SseEvent::MessageStop => {
+                self.stopped = true;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    /// Ends the stream: an error if `message_stop` never arrived, a warning
+    /// (but the text) if generation hit `max_tokens`.
+    fn finish(self) -> std::result::Result<StreamResult, AnthropicApiError> {
+        if !self.stopped {
+            return Err(AnthropicApiError::Api {
+                status: 0,
+                body: format!(
+                    "stream ended before message_stop after {} chars (stop_reason={:?})",
+                    self.text.len(),
+                    self.stop_reason
+                ),
+            });
+        }
+        if self.stop_reason.as_deref() == Some("max_tokens") {
+            log::warn!("Anthropic stream stopped at max_tokens; answer is truncated");
+        }
+        Ok(StreamResult { text: self.text, thinking: self.thinking, usage: self.usage })
+    }
 }
 
 // ── AnthropicClient ──────────────────────────────────────────────────────────
@@ -409,7 +520,11 @@ impl AnthropicClient {
     }
 
     /// Streaming chat. Calls `on_chunk` for each text delta as it arrives.
-    /// Returns the complete result when the stream ends.
+    /// Returns the complete result when the stream ends with `message_stop`.
+    ///
+    /// A stream that ends before `message_stop` is an error (the answer was
+    /// cut off). `stop_reason == "max_tokens"` is logged as a warning and the
+    /// truncated text returned, since the stream itself completed normally.
     pub async fn stream_chat(
         &self,
         request: &ChatRequest,
@@ -436,42 +551,13 @@ impl AnthropicClient {
         let reader = StreamReader::new(byte_stream);
         let mut lines = tokio::io::BufReader::new(reader).lines();
 
-        let mut text = String::new();
-        let mut thinking = String::new();
-        let mut usage: Option<Usage> = None;
-
+        let mut acc = StreamAccumulator::default();
         while let Some(line) = lines.next_line().await? {
-            let line = line.trim().to_string();
-            if !line.starts_with("data: ") { continue; }
-            let data = &line[6..];
-            if data == "[DONE]" { break; }
-
-            match serde_json::from_str::<SseEvent>(data) {
-                Ok(SseEvent::ContentBlockDelta { delta, .. }) => match delta {
-                    SseDelta::TextDelta { text: chunk } => {
-                        text.push_str(&chunk);
-                        on_chunk(chunk);
-                    }
-                    SseDelta::ThinkingDelta { thinking: chunk } => {
-                        thinking.push_str(&chunk);
-                    }
-                    _ => {}
-                },
-                Ok(SseEvent::MessageStart { message }) => {
-                    usage = message.usage;
-                }
-                Ok(SseEvent::Error { error }) => {
-                    return Err(AnthropicApiError::Api {
-                        status: 0,
-                        body: format!("{}: {}", error.kind, error.message),
-                    });
-                }
-                Ok(SseEvent::MessageStop) => break,
-                _ => {}
+            if acc.feed_line(&line, &mut on_chunk)? {
+                break;
             }
         }
-
-        Ok(StreamResult { text, thinking, usage })
+        acc.finish()
     }
 
     /// Count tokens for a request without sending it.
@@ -560,7 +646,10 @@ fn build_history_messages(history: Vec<ErhChatMessage>) -> Vec<ApiMessage> {
 
 /// Run the tool-use agentic loop. `initial_messages` is everything up to and
 /// including the first user turn; `response` is the first assistant response.
-/// Returns the final text response.
+///
+/// Executes requested tools and re-sends until the model answers without tool
+/// use. Returns that final response, or an `AnthropicError` if the model is
+/// still asking for tools after `MAX_ITER` rounds.
 #[cfg(feature = "tools")]
 async fn run_tool_loop(
     client: &AnthropicClient,
@@ -573,22 +662,15 @@ async fn run_tool_loop(
     let mut extra: Vec<ApiMessage> = Vec::new();
 
     for _ in 0..MAX_ITER {
-        let tool_uses: Vec<_> = response
-            .content
-            .iter()
-            .filter_map(|b| {
-                if let ContentBlock::ToolUse { id, name, input } = b {
-                    Some((id.clone(), name.clone(), input.clone()))
-                } else { None }
-            })
-            .collect();
-
-        if tool_uses.is_empty() { break; }
+        let tool_uses = owned_tool_uses(&response);
+        if tool_uses.is_empty() {
+            return Ok(response);
+        }
 
         debug!("Tool loop: {} tool call(s) requested", tool_uses.len());
 
-        // Append the assistant turn (contains ToolUse blocks).
-        extra.push(ApiMessage::assistant(response.content.clone()));
+        // Append the assistant turn (ToolUse and signed Thinking blocks, unchanged).
+        extra.push(ApiMessage::assistant(echo_content(&response.content)));
 
         // Execute tools and collect results.
         let mut results = Vec::new();
@@ -612,7 +694,46 @@ async fn run_tool_loop(
         response = client.send(&new_req).await.map_err(ErhLlmError::from)?;
     }
 
-    Ok(response)
+    if owned_tool_uses(&response).is_empty() {
+        return Ok(response);
+    }
+    Err(ErhLlmError::AnthropicError(format!(
+        "model still requesting tools after {MAX_ITER} rounds"
+    )))
+}
+
+/// Clones the `(id, name, input)` of every ToolUse block in `response`.
+#[cfg(feature = "tools")]
+fn owned_tool_uses(response: &ChatResponse) -> Vec<(String, String, serde_json::Value)> {
+    response
+        .tool_uses()
+        .into_iter()
+        .map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone()))
+        .collect()
+}
+
+/// Content of an assistant turn as it must be echoed back: every block
+/// unchanged (thinking signatures included) except [`ContentBlock::Unknown`],
+/// which carries no data to send.
+#[cfg_attr(not(feature = "tools"), allow(dead_code))]
+fn echo_content(content: &[ContentBlock]) -> Vec<ContentBlock> {
+    content.iter().filter(|b| b.is_known()).cloned().collect()
+}
+
+/// Returns at most the first `max_chars` characters of `s`, never splitting
+/// a multi-byte character.
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte, _)) => &s[..byte],
+        None => s,
+    }
+}
+
+/// Warns when a non-streamed answer was cut off at `max_tokens`.
+fn warn_if_truncated(response: &ChatResponse) {
+    if response.stop_reason.as_deref() == Some("max_tokens") {
+        log::warn!("Anthropic response stopped at max_tokens; answer is truncated");
+    }
 }
 
 // ── Public chat functions ────────────────────────────────────────────────────
@@ -651,7 +772,7 @@ pub(crate) async fn anthropic_chat_via(
         system: None,
         tools: None,
         thinking: thinking_budget.map(ThinkingConfig::enabled),
-        temperature: model.temperature,
+        temperature: None,
         stream: None,
     };
 
@@ -675,6 +796,7 @@ pub(crate) async fn anthropic_chat_via(
         } else { response }
     } else { response };
 
+    warn_if_truncated(&response);
     let text = response.text();
     debug!("Anthropic response: {text}");
     Ok(text)
@@ -726,7 +848,7 @@ pub(crate) async fn anthropic_chat_with_system_via(
         system: Some(vec![system_block]),
         tools: None,
         thinking: thinking_budget.map(ThinkingConfig::enabled),
-        temperature: model.temperature,
+        temperature: None,
         stream: None,
     };
 
@@ -740,7 +862,7 @@ pub(crate) async fn anthropic_chat_with_system_via(
         }
     }
 
-    debug!("Sending to Anthropic (model={}, system={}...): {user_query}", model.model, &system[..system.len().min(40)]);
+    debug!("Sending to Anthropic (model={}, system={}...): {user_query}", model.model, truncate_chars(&system, 40));
     let response = client.send(&request).await.map_err(ErhLlmError::from)?;
 
     #[cfg(feature = "tools")]
@@ -750,6 +872,7 @@ pub(crate) async fn anthropic_chat_with_system_via(
         } else { response }
     } else { response };
 
+    warn_if_truncated(&response);
     let text = response.text();
     debug!("Anthropic response: {text}");
     Ok(text)
@@ -882,7 +1005,7 @@ impl LlmProvider for AnthropicProvider {
             system: Some(vec![SystemBlock::new(&system)]),
             tools: None,
             thinking: None,
-            temperature: model.temperature,
+            temperature: None,
             stream: Some(true),
         };
 
@@ -892,5 +1015,141 @@ impl LlmProvider for AnthropicProvider {
             .map_err(ErhLlmError::from)?;
 
         Ok(result.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request built the way the chat paths build it.
+    fn request() -> ChatRequest {
+        ChatRequest {
+            model: "claude-x".into(),
+            max_tokens: DEFAULT_MAX_TOKENS,
+            messages: vec![ApiMessage::user_text("hi")],
+            system: Some(vec![SystemBlock::new("sys")]),
+            tools: None,
+            thinking: None,
+            temperature: Some(0.0),
+            stream: None,
+        }
+    }
+
+    /// Sampling parameters never reach the wire, even when set on the struct;
+    /// thinking is absent unless a budget is given.
+    #[test]
+    fn request_never_serializes_sampling_params() {
+        let v = serde_json::to_value(request()).unwrap();
+        let obj = v.as_object().unwrap();
+        for key in ["temperature", "top_p", "top_k", "thinking"] {
+            assert!(!obj.contains_key(key), "{key} must not be sent: {v}");
+        }
+    }
+
+    /// Thinking blocks keep their signature through a parse/serialize round trip.
+    #[test]
+    fn thinking_block_round_trips_signature() {
+        let raw = serde_json::json!({"type": "thinking", "thinking": "hmm", "signature": "sig=="});
+        let block: ContentBlock = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(block.as_thinking(), Some("hmm"));
+        assert_eq!(serde_json::to_value(&block).unwrap(), raw);
+
+        // No signature in -> no signature out.
+        let bare = serde_json::json!({"type": "thinking", "thinking": "x"});
+        let block: ContentBlock = serde_json::from_value(bare.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&block).unwrap(), bare);
+    }
+
+    /// Unknown block types do not fail the whole response and are dropped
+    /// when the turn is echoed back.
+    #[test]
+    fn unknown_content_blocks_are_tolerated_and_not_echoed() {
+        let resp: ChatResponse = serde_json::from_value(serde_json::json!({
+            "content": [
+                {"type": "thinking", "thinking": "t", "signature": "s"},
+                {"type": "server_tool_use", "id": "srv", "name": "web_search", "input": {}},
+                {"type": "text", "text": "answer", "citations": []},
+                {"type": "tool_use", "id": "tu1", "name": "lookup", "input": {"input": "q"}}
+            ],
+            "stop_reason": "tool_use"
+        })).unwrap();
+        assert_eq!(resp.text(), "answer");
+        assert_eq!(resp.tool_uses().len(), 1);
+
+        let echoed = echo_content(&resp.content);
+        assert_eq!(echoed.len(), 3);
+        let json = serde_json::to_value(ApiMessage::assistant(echoed)).unwrap();
+        assert_eq!(json["content"][0]["signature"], "s");
+        assert!(!json.to_string().contains("unknown"));
+    }
+
+    /// Truncation for log lines never splits a multi-byte character.
+    #[test]
+    fn truncate_chars_is_char_boundary_safe() {
+        let s = "åäö".repeat(20); // 2 bytes per char; byte 40 is fine, 41 would not be
+        assert_eq!(truncate_chars(&s, 40).chars().count(), 40);
+        assert_eq!(truncate_chars("€uro", 1), "€");
+        assert_eq!(truncate_chars("ab", 40), "ab");
+        assert_eq!(truncate_chars("", 3), "");
+    }
+
+    /// Runs SSE `lines` through the accumulator, collecting text chunks.
+    fn run_stream(lines: &[&str]) -> (std::result::Result<StreamResult, AnthropicApiError>, Vec<String>) {
+        let mut acc = StreamAccumulator::default();
+        let mut chunks = Vec::new();
+        let mut push = |c: String| chunks.push(c);
+        for line in lines {
+            match acc.feed_line(line, &mut push) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) => return (Err(e), chunks),
+            }
+        }
+        (acc.finish(), chunks)
+    }
+
+    const START: &str = r#"data: {"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}}"#;
+    const BLOCK: &str = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
+    const DELTA: &str = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#;
+    const STOP: &str = r#"data: {"type":"message_stop"}"#;
+
+    /// A complete stream returns its text.
+    #[test]
+    fn complete_stream_returns_text() {
+        let end = r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#;
+        let (res, chunks) = run_stream(&[START, "event: x", BLOCK, DELTA, "", end, STOP]);
+        let res = res.unwrap();
+        assert_eq!(res.text, "Hello");
+        assert_eq!(chunks, ["Hello"]);
+        assert_eq!(res.usage.unwrap().output_tokens, 5);
+    }
+
+    /// A stream cut off before `message_stop` is an error, not a partial Ok.
+    #[test]
+    fn stream_without_message_stop_is_error() {
+        let (res, _) = run_stream(&[START, BLOCK, DELTA]);
+        assert!(res.is_err());
+    }
+
+    /// `max_tokens` is reported as a warning; the text is still returned.
+    #[test]
+    fn max_tokens_stream_returns_text() {
+        let end = r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}"#;
+        let (res, _) = run_stream(&[START, DELTA, end, STOP]);
+        assert_eq!(res.unwrap().text, "Hello");
+    }
+
+    /// Unknown event/delta types are skipped; an error event fails the stream.
+    #[test]
+    fn unknown_events_skipped_error_event_fails() {
+        let odd = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{}}}"#;
+        let new_event = r#"data: {"type":"brand_new_event","x":1}"#;
+        let (res, _) = run_stream(&[START, odd, new_event, DELTA, STOP]);
+        assert_eq!(res.unwrap().text, "Hello");
+
+        let err = r#"data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
+        let (res, _) = run_stream(&[START, DELTA, err, STOP]);
+        assert!(res.err().unwrap().to_string().contains("overloaded_error"));
     }
 }

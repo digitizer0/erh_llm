@@ -28,6 +28,8 @@ pub enum MistralError {
     Json(#[from] serde_json::Error),
     #[error("Stream ended unexpectedly")]
     StreamEnded,
+    #[error("invalid UTF-8 in stream: {0}")]
+    Utf8(#[from] std::str::Utf8Error),
 }
 
 // ── Message types ─────────────────────────────────────────────────────────────
@@ -237,11 +239,218 @@ pub struct StreamChoice {
     pub finish_reason: Option<String>,
 }
 
+/// Incremental message fragment of one streamed choice.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Delta {
     pub role: Option<String>,
     pub content: Option<String>,
-    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Tool-call fragments; aggregate them with [`ToolCallAggregator`].
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+/// One streamed tool-call fragment. Every field is optional: the first
+/// fragment of a call usually carries `id` and `function.name`, later ones
+/// only further pieces of `function.arguments`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ToolCallDelta {
+    /// Position of the call this fragment belongs to.
+    pub index: Option<u32>,
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub call_type: Option<String>,
+    pub function: Option<FunctionCallDelta>,
+}
+
+/// Function part of a [`ToolCallDelta`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FunctionCallDelta {
+    pub name: Option<String>,
+    /// Usually a string fragment of the JSON arguments; some servers send a
+    /// whole JSON object instead, which is appended in serialized form.
+    pub arguments: Option<serde_json::Value>,
+}
+
+/// Collects streamed [`ToolCallDelta`] fragments into complete [`ToolCall`]s.
+///
+/// Fragments are grouped by `index` (falling back to their position in the
+/// delta when no index is sent): `id`, `type` and `name` are taken from the
+/// first fragment that carries them, `arguments` strings are concatenated.
+#[derive(Debug, Default)]
+pub struct ToolCallAggregator {
+    calls: std::collections::BTreeMap<u32, PartialToolCall>,
+}
+
+/// A tool call that is still being assembled from fragments.
+#[derive(Debug, Default)]
+struct PartialToolCall {
+    id: Option<String>,
+    call_type: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+impl ToolCallAggregator {
+    /// Adds the tool-call fragments of one delta.
+    ///
+    /// * `deltas` - the `delta.tool_calls` array of a stream chunk.
+    pub fn push(&mut self, deltas: &[ToolCallDelta]) {
+        for (pos, d) in deltas.iter().enumerate() {
+            let idx = d.index.unwrap_or(pos as u32);
+            let call = self.calls.entry(idx).or_default();
+            if call.id.is_none() { call.id = d.id.clone().filter(|s| !s.is_empty()); }
+            if call.call_type.is_none() { call.call_type = d.call_type.clone(); }
+            if let Some(f) = &d.function {
+                if call.name.is_none() { call.name = f.name.clone().filter(|s| !s.is_empty()); }
+                match &f.arguments {
+                    Some(serde_json::Value::String(s)) => call.arguments.push_str(s),
+                    Some(serde_json::Value::Null) | None => {}
+                    Some(other) => call.arguments.push_str(&other.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Returns true when no fragment has been pushed.
+    pub fn is_empty(&self) -> bool { self.calls.is_empty() }
+
+    /// Finishes aggregation and returns the complete calls in index order.
+    ///
+    /// Calls that never received a function name are dropped (with a
+    /// warning); a missing id becomes `call_<index>` and empty arguments
+    /// become `{}`.
+    pub fn finish(self) -> Vec<ToolCall> {
+        self.calls.into_iter().filter_map(|(idx, c)| {
+            let Some(name) = c.name else {
+                log::warn!("Mistral stream: dropping tool call #{idx} without a function name");
+                return None;
+            };
+            Some(ToolCall {
+                id: c.id.unwrap_or_else(|| format!("call_{idx}")),
+                call_type: c.call_type.unwrap_or_else(|| "function".into()),
+                function: FunctionCall {
+                    name,
+                    arguments: if c.arguments.is_empty() { "{}".into() } else { c.arguments },
+                },
+            })
+        }).collect()
+    }
+}
+
+// ── SSE line buffering ────────────────────────────────────────────────────────
+
+/// One parsed SSE `data:` payload of the chat stream.
+#[derive(Debug)]
+pub enum SseItem {
+    /// A JSON stream chunk.
+    Chunk(StreamChunk),
+    /// The `data: [DONE]` terminator.
+    Done,
+}
+
+/// Splits a byte stream into SSE lines across network-chunk boundaries.
+///
+/// Bytes are buffered until a `\n` arrives, so a line (or a multi-byte UTF-8
+/// character) split over two network chunks is decoded only once complete.
+#[derive(Debug, Default)]
+pub struct SseLineBuffer {
+    buf: Vec<u8>,
+}
+
+impl SseLineBuffer {
+    /// Feeds raw bytes and returns the items of every line completed by them.
+    ///
+    /// * `bytes` - the next network chunk.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<std::result::Result<SseItem, MistralError>> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel;
+            if let Some(item) = parse_sse_line(&self.buf[start..end]) {
+                out.push(item);
+            }
+            start = end + 1;
+        }
+        self.buf.drain(..start);
+        out
+    }
+
+    /// Flushes a final line that was not terminated by `\n`.
+    pub fn finish(&mut self) -> Option<std::result::Result<SseItem, MistralError>> {
+        let rest = std::mem::take(&mut self.buf);
+        parse_sse_line(&rest)
+    }
+}
+
+/// Parses one complete SSE line (without its `\n`).
+///
+/// Returns `None` for lines that carry no data (blank lines, comments,
+/// `event:`/`id:` fields), `Some(Ok(SseItem::Done))` for `data: [DONE]`, and a
+/// parsed chunk or the UTF-8/JSON error otherwise.
+fn parse_sse_line(line: &[u8]) -> Option<std::result::Result<SseItem, MistralError>> {
+    let line = match std::str::from_utf8(line) {
+        Ok(s) => s.trim_end_matches('\r'),
+        Err(e) => return Some(Err(MistralError::Utf8(e))),
+    };
+    let data = line.strip_prefix("data:")?;
+    let data = data.strip_prefix(' ').unwrap_or(data);
+    if data.trim().is_empty() {
+        return None;
+    }
+    if data.trim() == "[DONE]" {
+        return Some(Ok(SseItem::Done));
+    }
+    Some(serde_json::from_str::<StreamChunk>(data).map(SseItem::Chunk).map_err(MistralError::Json))
+}
+
+/// What a consumed chat stream produced.
+#[derive(Debug, Default)]
+pub struct StreamOutcome {
+    /// Concatenated text deltas.
+    pub text: String,
+    /// Tool calls assembled from `delta.tool_calls` fragments.
+    pub tool_calls: Vec<ToolCall>,
+    /// Last `finish_reason` seen, e.g. `stop`, `length` or `tool_calls`.
+    pub finish_reason: Option<String>,
+}
+
+/// Drains a chat stream, forwarding each non-empty text delta to `on_chunk`
+/// and aggregating tool-call fragments.
+///
+/// * `stream` - items from [`MistralClient::chat_stream`].
+/// * `on_chunk` - receives every text delta as it arrives.
+///
+/// Returns the first stream error instead of a partial answer.
+pub async fn collect_stream<S>(
+    mut stream: S,
+    on_chunk: &mut (dyn FnMut(String) + Send),
+) -> std::result::Result<StreamOutcome, MistralError>
+where
+    S: Stream<Item = std::result::Result<StreamChunk, MistralError>> + Unpin,
+{
+    use futures::StreamExt;
+
+    let mut out = StreamOutcome::default();
+    let mut calls = ToolCallAggregator::default();
+    while let Some(item) = stream.next().await {
+        let chunk = item?;
+        for choice in chunk.choices {
+            if let Some(delta) = choice.delta.content
+                && !delta.is_empty()
+            {
+                out.text.push_str(&delta);
+                on_chunk(delta);
+            }
+            if let Some(tc) = &choice.delta.tool_calls {
+                calls.push(tc);
+            }
+            if choice.finish_reason.is_some() {
+                out.finish_reason = choice.finish_reason;
+            }
+        }
+    }
+    out.tool_calls = calls.finish();
+    Ok(out)
 }
 
 // ── Embeddings ────────────────────────────────────────────────────────────────
@@ -371,18 +580,7 @@ impl MistralClient {
         }).await?;
         let resp = Self::check(resp).await?;
 
-        use futures::StreamExt;
-        let stream = resp.bytes_stream().flat_map(|res| {
-            let items: Vec<_> = match res {
-                Err(e) => vec![Err(MistralError::Reqwest(e))],
-                Ok(bytes) => String::from_utf8_lossy(&bytes).lines()
-                    .filter(|l| l.starts_with("data: ") && *l != "data: [DONE]")
-                    .map(|l| serde_json::from_str::<StreamChunk>(&l["data: ".len()..]).map_err(MistralError::Json))
-                    .collect(),
-            };
-            futures::stream::iter(items)
-        });
-        Ok(Box::pin(stream))
+        Ok(Box::pin(sse_chunks(resp.bytes_stream())))
     }
 
     pub async fn embeddings(&self, req: EmbeddingRequest) -> std::result::Result<EmbeddingResponse, MistralError> {
@@ -405,6 +603,83 @@ impl MistralClient {
         }).await?;
         Ok(Self::check(resp).await?.json().await?)
     }
+}
+
+/// Turns a raw SSE byte stream into parsed [`StreamChunk`]s.
+///
+/// Lines are reassembled across network chunks by [`SseLineBuffer`]. The
+/// stream ends at `data: [DONE]` or after the first error. A byte stream
+/// that ends without `[DONE]` and without any `finish_reason` was cut off
+/// and yields [`MistralError::StreamEnded`].
+///
+/// * `bytes` - the response body, e.g. `reqwest::Response::bytes_stream()`.
+fn sse_chunks<S, B, E>(bytes: S) -> impl Stream<Item = std::result::Result<StreamChunk, MistralError>> + Send
+where
+    S: Stream<Item = std::result::Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]> + Send,
+    E: Into<MistralError> + Send,
+{
+    use futures::StreamExt;
+    use std::collections::VecDeque;
+
+    struct State<S> {
+        bytes: Pin<Box<S>>,
+        buf: SseLineBuffer,
+        queue: VecDeque<std::result::Result<SseItem, MistralError>>,
+        saw_finish: bool,
+        eof: bool,
+        ended: bool,
+    }
+
+    let state = State {
+        bytes: Box::pin(bytes),
+        buf: SseLineBuffer::default(),
+        queue: VecDeque::new(),
+        saw_finish: false,
+        eof: false,
+        ended: false,
+    };
+
+    futures::stream::unfold(state, |mut st| async move {
+        loop {
+            if st.ended {
+                return None;
+            }
+            match st.queue.pop_front() {
+                Some(Ok(SseItem::Chunk(chunk))) => {
+                    if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
+                        st.saw_finish = true;
+                    }
+                    return Some((Ok(chunk), st));
+                }
+                Some(Ok(SseItem::Done)) => return None,
+                Some(Err(e)) => {
+                    st.ended = true;
+                    return Some((Err(e), st));
+                }
+                None => {}
+            }
+            if st.eof {
+                // Body over, queue drained, no `[DONE]` seen.
+                st.ended = true;
+                if st.saw_finish {
+                    return None;
+                }
+                return Some((Err(MistralError::StreamEnded), st));
+            }
+            match st.bytes.next().await {
+                Some(Ok(b)) => st.queue.extend(st.buf.push(b.as_ref())),
+                Some(Err(e)) => {
+                    st.ended = true;
+                    return Some((Err(e.into()), st));
+                }
+                None => {
+                    st.eof = true;
+                    st.queue.extend(st.buf.finish());
+                }
+            }
+        }
+    })
 }
 
 // ── LlmProvider ───────────────────────────────────────────────────────────────
@@ -570,6 +845,26 @@ impl MistralProvider {
     }
 }
 
+/// Replays stored turns as user/assistant message pairs.
+///
+/// Turns whose `bot_response` is empty (e.g. a tool-use turn or a failed
+/// answer) are skipped entirely: an empty assistant message is rejected or
+/// misread by the API.
+///
+/// * `history` - prior turns, oldest first.
+fn history_messages(history: &[ErhChatMessage]) -> Vec<Message> {
+    let mut out = Vec::with_capacity(history.len() * 2);
+    for m in history {
+        if m.bot_response.trim().is_empty() {
+            debug!("Mistral: skipping history turn with empty bot_response");
+            continue;
+        }
+        out.push(Message::user(&m.user_message));
+        out.push(Message::assistant(&m.bot_response));
+    }
+    out
+}
+
 /// Converts a component registry into Mistral tool definitions.
 #[cfg(feature = "tools")]
 fn mistral_tools(components: &ComponentRegistry) -> Vec<Tool> {
@@ -610,9 +905,7 @@ impl LlmProvider for MistralProvider {
         user_text: String,
         #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
     ) -> Result<String> {
-        let mut messages: Vec<Message> = history.iter().flat_map(|m| {
-            [Message::user(&m.user_message), Message::assistant(&m.bot_response)]
-        }).collect();
+        let mut messages = history_messages(&history);
         messages.push(Message::user(&user_text));
 
         self.run_chat(
@@ -631,10 +924,7 @@ impl LlmProvider for MistralProvider {
         #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
     ) -> Result<String> {
         let mut messages = vec![Message::system(&system)];
-        for m in &history {
-            messages.push(Message::user(&m.user_message));
-            messages.push(Message::assistant(&m.bot_response));
-        }
+        messages.extend(history_messages(&history));
         messages.push(Message::user(&user_query));
 
         self.run_chat(
@@ -643,6 +933,16 @@ impl LlmProvider for MistralProvider {
         ).await
     }
 
+    /// Streams an answer, forwarding each text delta to `on_chunk`.
+    ///
+    /// The streaming request carries no tool definitions (tool use is
+    /// answered through the non-streaming tool loop by the caller), so tool
+    /// calls are not executed here. Should the model still end the stream in
+    /// tool calls, they are aggregated and reported: as an error when there is
+    /// no text to return, otherwise as a warning. A stream error (transport,
+    /// UTF-8, JSON, truncation) is returned as `MistralError`, never as a
+    /// partial `Ok`. `finish_reason == "length"` is logged and the (truncated)
+    /// text returned.
     #[allow(clippy::too_many_arguments)]
     async fn stream_chat_with_system(
         &self,
@@ -654,44 +954,197 @@ impl LlmProvider for MistralProvider {
         on_chunk: &mut (dyn FnMut(String) + Send),
         #[cfg(feature = "tools")] _components: Option<&ComponentRegistry>,
     ) -> Result<String> {
-        use futures::StreamExt;
-
         let mut messages = vec![Message::system(&system)];
-        for m in &history {
-            messages.push(Message::user(&m.user_message));
-            messages.push(Message::assistant(&m.bot_response));
-        }
+        messages.extend(history_messages(&history));
         messages.push(Message::user(&user_query));
 
-        let mut req = ChatRequest::new(self.model_id(model), messages);
-        if let Some(t) = options.temperature { req = req.temperature(t); }
-        if let Some(n) = options.max_tokens  { req = req.max_tokens(n); }
-        if options.safe_prompt               { req = req.safe_prompt(); }
+        let req = self.request(model, messages, &options);
 
         debug!("Mistral stream_chat_with_system → model={}", req.model);
-        let mut stream = self.client().chat_stream(req).await
+        let stream = self.client().chat_stream(req).await
             .map_err(|e| ErhLlmError::MistralError(e.to_string()))?;
 
-        let mut full = String::new();
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(chunk) => {
-                    for choice in chunk.choices {
-                        if let Some(delta) = choice.delta.content
-                            && !delta.is_empty()
-                        {
-                            full.push_str(&delta);
-                            on_chunk(delta);
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::warn!("Mistral stream chunk error: {e}");
-                    break;
-                }
-            }
-        }
+        let outcome = collect_stream(stream, on_chunk).await
+            .map_err(|e| ErhLlmError::MistralError(format!("stream failed: {e}")))?;
 
-        Ok(full)
+        if outcome.finish_reason.as_deref() == Some("length") {
+            log::warn!("Mistral stream stopped at max_tokens; answer is truncated");
+        }
+        if !outcome.tool_calls.is_empty() {
+            let names: Vec<&str> = outcome.tool_calls.iter().map(|c| c.function.name.as_str()).collect();
+            if outcome.text.trim().is_empty() {
+                return Err(ErhLlmError::MistralError(format!(
+                    "stream ended in tool call(s) {names:?}, which the streaming path does not execute"
+                )));
+            }
+            log::warn!("Mistral stream: ignoring tool call(s) {names:?} after a text answer");
+        }
+        Ok(outcome.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+
+    /// Builds one SSE `data:` line for a content delta.
+    fn content_line(text: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "id": "x", "model": "m",
+                "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }]
+            })
+        )
+    }
+
+    /// Feeds `body` to a fresh buffer split at every byte position given.
+    fn feed_split(body: &[u8], cuts: &[usize]) -> Vec<SseItem> {
+        let mut buf = SseLineBuffer::default();
+        let mut out = Vec::new();
+        let mut prev = 0;
+        for &c in cuts.iter().chain(std::iter::once(&body.len())) {
+            out.extend(buf.push(&body[prev..c]).into_iter().map(|r| r.unwrap()));
+            prev = c;
+        }
+        out.extend(buf.finish().map(|r| r.unwrap()));
+        out
+    }
+
+    /// Concatenates the content deltas of parsed items.
+    fn texts(items: &[SseItem]) -> String {
+        items.iter().filter_map(|i| match i {
+            SseItem::Chunk(c) => c.choices[0].delta.content.clone(),
+            SseItem::Done => None,
+        }).collect()
+    }
+
+    /// A line and a multi-byte character split across network chunks are
+    /// reassembled before decoding; `[DONE]` is recognised.
+    #[test]
+    fn line_buffer_reassembles_split_lines_and_utf8() {
+        let body = format!("{}{}data: [DONE]\n\n", content_line("Hej "), content_line("Ålö €"));
+        let bytes = body.as_bytes();
+        // Cut inside the 3-byte '€' and inside the first JSON line.
+        let euro = body.find('€').unwrap();
+        let items = feed_split(bytes, &[10, euro + 1, euro + 2]);
+        assert_eq!(texts(&items), "Hej Ålö €");
+        assert!(matches!(items.last(), Some(SseItem::Done)));
+
+        // Byte-by-byte delivery gives the same result.
+        let cuts: Vec<usize> = (1..bytes.len()).collect();
+        assert_eq!(texts(&feed_split(bytes, &cuts)), "Hej Ålö €");
+    }
+
+    /// CRLF line endings, comments and non-data fields are tolerated; an
+    /// unterminated final line is flushed by `finish`.
+    #[test]
+    fn line_buffer_handles_crlf_comments_and_trailing_line() {
+        let body = format!(": keep-alive\r\nevent: chunk\r\n{}", content_line("a").replace('\n', "\r\n"));
+        let mut buf = SseLineBuffer::default();
+        let items: Vec<_> = buf.push(body.as_bytes()).into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(texts(&items), "a");
+        assert!(buf.push(b"data: [DO").is_empty());
+        assert!(buf.push(b"NE]").is_empty());
+        assert!(matches!(buf.finish(), Some(Ok(SseItem::Done))));
+    }
+
+    /// Malformed JSON is an error, not a silently skipped line.
+    #[test]
+    fn line_buffer_reports_bad_json() {
+        let mut buf = SseLineBuffer::default();
+        let items = buf.push(b"data: {not json}\n");
+        assert!(matches!(items.as_slice(), [Err(MistralError::Json(_))]));
+    }
+
+    /// Tool-call fragments are merged by index: id/name from the first
+    /// fragment, arguments concatenated.
+    #[test]
+    fn tool_call_fragments_are_aggregated_by_index() {
+        let deltas: Vec<Vec<ToolCallDelta>> = [
+            r#"[{"index":0,"id":"abc","type":"function","function":{"name":"get_weather","arguments":"{\"ci"}}]"#,
+            r#"[{"index":1,"id":"def","function":{"name":"get_time","arguments":""}}]"#,
+            r#"[{"index":0,"function":{"arguments":"ty\":\"Lund\"}"}}]"#,
+            r#"[{"index":1,"function":{"arguments":{"tz":"CET"}}}]"#,
+        ].iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+
+        let mut agg = ToolCallAggregator::default();
+        for d in &deltas { agg.push(d); }
+        let calls = agg.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "abc");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[0].function.parse_arguments().unwrap(), serde_json::json!({"city": "Lund"}));
+        assert_eq!(calls[1].id, "def");
+        assert_eq!(calls[1].call_type, "function");
+        assert_eq!(calls[1].function.parse_arguments().unwrap(), serde_json::json!({"tz": "CET"}));
+    }
+
+    /// A whole stream that ends in tool calls parses and yields complete calls.
+    #[tokio::test]
+    async fn stream_ending_in_tool_calls_yields_complete_calls() {
+        let chunk = |delta: serde_json::Value, finish: Option<&str>| format!(
+            "data: {}\n\n",
+            serde_json::json!({"id":"x","model":"m","choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+        );
+        let body = [
+            chunk(serde_json::json!({"role":"assistant","content":""}), None),
+            chunk(serde_json::json!({"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"lookup","arguments":"{\"q\":"}}]}), None),
+            chunk(serde_json::json!({"tool_calls":[{"index":0,"function":{"arguments":"\"rust\"}"}}]}), Some("tool_calls")),
+            "data: [DONE]\n\n".to_string(),
+        ].concat();
+        // Deliver in 7-byte network chunks.
+        let pieces: Vec<std::result::Result<Vec<u8>, MistralError>> =
+            body.as_bytes().chunks(7).map(|c| Ok(c.to_vec())).collect();
+        let stream = Box::pin(sse_chunks(futures::stream::iter(pieces)));
+
+        let mut seen = Vec::new();
+        let out = collect_stream(stream, &mut |c| seen.push(c)).await.unwrap();
+        assert!(out.text.is_empty() && seen.is_empty());
+        assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].id, "c1");
+        assert_eq!(out.tool_calls[0].function.arguments, r#"{"q":"rust"}"#);
+    }
+
+    /// A JSON error mid-stream surfaces as an error, not a partial answer.
+    #[tokio::test]
+    async fn stream_json_error_is_not_partial_ok() {
+        let body = format!("{}data: {{broken\n\n", content_line("partial"));
+        let stream = Box::pin(sse_chunks(futures::stream::iter(
+            vec![Ok::<_, MistralError>(body.into_bytes())],
+        )));
+        let mut seen = Vec::new();
+        let err = collect_stream(stream, &mut |c| seen.push(c)).await.unwrap_err();
+        assert!(matches!(err, MistralError::Json(_)), "{err:?}");
+        assert_eq!(seen, ["partial"]);
+    }
+
+    /// A body cut off before `[DONE]` or any finish_reason is an error.
+    #[tokio::test]
+    async fn truncated_stream_is_an_error() {
+        let stream = sse_chunks(futures::stream::iter(
+            vec![Ok::<_, MistralError>(content_line("half").into_bytes())],
+        ));
+        let items: Vec<_> = stream.collect().await;
+        assert!(matches!(items.last(), Some(Err(MistralError::StreamEnded))));
+    }
+
+    /// History turns without an answer are not replayed as empty assistant
+    /// messages.
+    #[test]
+    fn empty_bot_responses_are_skipped_in_history() {
+        let turn = |u: &str, b: &str| ErhChatMessage {
+            user_message: u.into(),
+            bot_response: b.into(),
+            ..Default::default()
+        };
+        let msgs = history_messages(&[turn("q1", "a1"), turn("q2", "  "), turn("q3", "a3")]);
+        let texts: Vec<String> = msgs.iter().map(|m| match &m.content {
+            MessageContent::Text(t) => t.clone(),
+            MessageContent::Parts(_) => String::new(),
+        }).collect();
+        assert_eq!(texts, ["q1", "a1", "q3", "a3"]);
     }
 }

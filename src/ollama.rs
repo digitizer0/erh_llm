@@ -109,6 +109,32 @@ struct ToolCallFunction {
     arguments: Value,
 }
 
+/// An error object Ollama emits instead of a chunk, e.g. `{"error":"..."}`.
+#[derive(Deserialize)]
+struct ErrorLine {
+    error: String,
+}
+
+/// Parses one NDJSON line of an Ollama chat stream.
+///
+/// * `line` - one trimmed, non-empty line.
+///
+/// Returns `Ok(Some(chunk))` for a stream chunk, `Ok(None)` for a line that
+/// is neither a chunk nor an error (logged and skipped), and an
+/// `OllamaError` when the server reports an error object mid-stream.
+fn parse_stream_line(line: &str) -> Result<Option<StreamChunk>> {
+    match serde_json::from_str::<StreamChunk>(line) {
+        Ok(chunk) => Ok(Some(chunk)),
+        Err(e) => {
+            if let Ok(err) = serde_json::from_str::<ErrorLine>(line) {
+                return Err(ErhLlmError::OllamaError(format!("Ollama stream error: {}", err.error)));
+            }
+            debug!("Ollama stream: skipping unparseable line ({e}): {line}");
+            Ok(None)
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct EmbedRequest {
     model: String,
@@ -290,8 +316,8 @@ pub async fn ollama_stream_chat_with_system(
     while let Some(line) = lines.next_line().await.map_err(|e| ErhLlmError::OllamaError(e.to_string()))? {
         let line = line.trim().to_string();
         if line.is_empty() { continue; }
-        match serde_json::from_str::<StreamChunk>(&line) {
-            Ok(chunk) => {
+        match parse_stream_line(&line)? {
+            Some(chunk) => {
                 let delta = chunk.message.content;
                 if !delta.is_empty() {
                     raw.push_str(&delta);
@@ -349,7 +375,7 @@ pub async fn ollama_stream_chat_with_system(
                     break;
                 }
             }
-            Err(e) => debug!("Ollama stream: skipping unparseable line ({e}): {line}"),
+            None => {}
         }
     }
 
@@ -453,6 +479,15 @@ fn strip_think_tags(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// Upper bound on model <-> tool round trips for one request.
+const MAX_TOOL_ROUNDS: usize = 10;
+
+/// Sends `messages` to `/api/chat` and, when the model requests tools (and
+/// `model.tool` allows them), executes them and re-sends with the results.
+///
+/// Returns the final answer with think blocks stripped, or an `OllamaError`
+/// on HTTP/JSON failure or when the model still requests tools after
+/// [`MAX_TOOL_ROUNDS`] rounds.
 #[cfg_attr(not(feature = "tools"), allow(unused_mut))]
 #[allow(dead_code)]
 async fn run_chat_loop(
@@ -467,7 +502,7 @@ async fn run_chat_loop(
     let url = format!("{host}:{port}/api/chat");
     let client = Client::new();
 
-    loop {
+    for _ in 0..MAX_TOOL_ROUNDS {
         let req = ChatRequest {
             model: model.model.clone(),
             messages: messages.clone(),
@@ -523,6 +558,9 @@ async fn run_chat_loop(
         debug!("Received response: {}", content);
         return Ok(content);
     }
+    Err(ErhLlmError::OllamaError(format!(
+        "model still requesting tools after {MAX_TOOL_ROUNDS} rounds"
+    )))
 }
 
 // ── LlmProvider implementation ────────────────────────────────────────────────
@@ -663,6 +701,52 @@ mod tests {
         // system + 5 retained turns * 2 + the new user turn
         assert_eq!(msgs.len(), 1 + MAX_HISTORY_TURNS * 2 + 1);
         assert_eq!(msgs[1].content, format!("q{}", 20 - MAX_HISTORY_TURNS));
+    }
+
+    /// A mid-stream `{"error": ...}` object is an error, not a skipped line.
+    #[test]
+    fn stream_error_object_is_reported() {
+        let err = parse_stream_line(r#"{"error":"model runner has unexpectedly stopped"}"#)
+            .err().expect("error object must fail");
+        assert!(matches!(&err, ErhLlmError::OllamaError(m) if m.contains("unexpectedly stopped")), "{err:?}");
+    }
+
+    /// Normal chunks parse; unrelated junk is skipped.
+    #[test]
+    fn stream_lines_parse_or_skip() {
+        let chunk = parse_stream_line(r#"{"message":{"role":"assistant","content":"hi"},"done":false}"#)
+            .unwrap().unwrap();
+        assert_eq!(chunk.message.content, "hi");
+        assert!(!chunk.done);
+        assert!(parse_stream_line("not json").unwrap().is_none());
+        assert!(parse_stream_line(r#"{"status":"ok"}"#).unwrap().is_none());
+    }
+
+    /// A model that keeps asking for tools is stopped after
+    /// `MAX_TOOL_ROUNDS` requests with an error instead of looping forever.
+    #[cfg(feature = "tools")]
+    #[tokio::test]
+    async fn tool_loop_is_bounded() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"again","arguments":{}}}]}}"#)
+            .expect(MAX_TOOL_ROUNDS)
+            .create_async()
+            .await;
+        let (host, port) = server.host_with_port().rsplit_once(':').map(|(h, p)| (h.to_string(), p.parse::<u16>().unwrap())).unwrap();
+        let mut model = ModelConfig::new("m");
+        model.tool = Some(true);
+
+        let err = run_chat_loop(
+            &format!("http://{host}"), port, &model, ModelOptions::default(),
+            vec![Message { role: "user".into(), content: "hi".into(), tool_calls: None }],
+            None, None,
+        ).await.unwrap_err();
+        assert!(matches!(&err, ErhLlmError::OllamaError(m) if m.contains("rounds")), "{err:?}");
+        mock.assert_async().await;
     }
 
     /// Reasoning scratchpads in stored answers are not replayed.

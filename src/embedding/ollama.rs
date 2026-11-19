@@ -38,6 +38,12 @@ impl OllamaEmbeddingProvider {
 
 #[async_trait]
 impl EmbeddingProvider for OllamaEmbeddingProvider {
+    /// Embeds `input` via Ollama's `/api/embed` endpoint.
+    ///
+    /// * `input` - the text to embed; must not be blank.
+    ///
+    /// Returns the first (only) vector of the response's `embeddings`
+    /// array, or an error for blank input, HTTP failure or an empty result.
     async fn generate_embeddings(&self, input: &str) -> Result<Vec<f32>, EmbeddingError> {
         if input.trim().is_empty() {
             return Err(EmbeddingError::InvalidInput("Input text cannot be empty".to_string()));
@@ -45,12 +51,12 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
 
         let request = OllamaEmbeddingRequest {
             model: self.config.model.clone(),
-            prompt: input.to_string(),
+            input: input.to_string(),
         };
 
         let response = self
             .client
-            .post(format!("{}/api/embeddings", self.config.base_url))
+            .post(format!("{}/api/embed", self.config.base_url.trim_end_matches('/')))
             .json(&request)
             .send()
             .await?;
@@ -65,23 +71,70 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
         }
 
         let embedding_response: OllamaEmbeddingResponse = response.json().await?;
-        Ok(embedding_response.embeddings)
+        embedding_response
+            .embeddings
+            .into_iter()
+            .next()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| EmbeddingError::ProviderError("Ollama returned no embedding".to_string()))
     }
 
+    /// Provider name used in logs.
     fn name(&self) -> &str {
         "Ollama"
     }
 }
 
-/// Request payload for the Ollama embedding API.
+/// Request payload for Ollama's `/api/embed` endpoint.
 #[derive(Debug, Serialize)]
 struct OllamaEmbeddingRequest {
     model: String,
-    prompt: String,
+    input: String,
 }
 
-/// Response payload from the Ollama embedding API.
+/// Response payload from `/api/embed`: one vector per input.
 #[derive(Debug, Deserialize)]
 struct OllamaEmbeddingResponse {
-    embeddings: Vec<f32>,
+    embeddings: Vec<Vec<f32>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Provider pointed at a mock server.
+    fn provider(url: String) -> OllamaEmbeddingProvider {
+        OllamaEmbeddingProvider::new(OllamaConfig { base_url: url, model: "nomic".into() })
+    }
+
+    /// Calls `/api/embed` with `input` and returns `embeddings[0]`.
+    #[tokio::test]
+    async fn uses_api_embed_and_parses_first_vector() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/embed")
+            .match_body(mockito::Matcher::Json(serde_json::json!({"model": "nomic", "input": "hello"})))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"model":"nomic","embeddings":[[0.1,0.2,0.3]]}"#)
+            .create_async()
+            .await;
+        let v = provider(format!("{}/", server.url())).generate_embeddings("hello").await.unwrap();
+        assert_eq!(v, vec![0.1, 0.2, 0.3]);
+        mock.assert_async().await;
+    }
+
+    /// An empty `embeddings` array is an error, not an empty vector.
+    #[tokio::test]
+    async fn empty_embeddings_is_error() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/api/embed")
+            .with_status(200)
+            .with_body(r#"{"embeddings":[]}"#)
+            .create_async()
+            .await;
+        let err = provider(server.url()).generate_embeddings("hello").await.unwrap_err();
+        assert!(matches!(err, EmbeddingError::ProviderError(_)), "{err:?}");
+    }
 }

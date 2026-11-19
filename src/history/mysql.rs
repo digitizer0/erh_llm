@@ -26,6 +26,23 @@ fn strip_think(s: String) -> String {
     out.trim().to_string()
 }
 
+/// Maximum number of turns [`MysqlHistory::read`] returns (caps token usage).
+pub const HISTORY_LIMIT: usize = 40;
+
+/// Newest turns of one chat first; `id` breaks timestamp ties. Parameters:
+/// `chatuuid`, row limit ([`HISTORY_LIMIT`]).
+const RECENT_HISTORY_SQL: &str = "SELECT username, user_message, bot_response, chatuuid \
+     FROM chat_history WHERE chatuuid = ? \
+     ORDER BY timestamp DESC, id DESC LIMIT ?";
+
+/// Turns rows fetched newest-first into chronological (oldest-first) order.
+///
+/// * `newest_first` - rows as returned by [`RECENT_HISTORY_SQL`].
+fn chronological<T>(mut newest_first: Vec<T>) -> Vec<T> {
+    newest_first.reverse();
+    newest_first
+}
+
 #[derive(Debug)]
 pub struct MysqlHistory {
     pool: Pool,
@@ -97,24 +114,21 @@ impl HistoryTrait for MysqlHistory {
         Ok(())
     }
 
-    /// Retrieves all [`ChatMessage`]s for the given `chatuuid` from MySQL.
+    /// Retrieves the newest [`HISTORY_LIMIT`] [`ChatMessage`]s for `chatuuid`,
+    /// oldest first.
     ///
-    /// Rows are fetched with a parameterised SELECT and mapped to
-    /// [`ChatMessage`] via [`ChatMessage::from_tuple`].
+    /// The SELECT fetches the newest rows (`ORDER BY timestamp DESC, id DESC
+    /// LIMIT`), which are then reversed into chronological order and mapped
+    /// via [`ChatMessage::from_tuple`] with think blocks stripped.
     ///
     /// # Errors
     /// Returns an error if a connection cannot be obtained or if the SELECT
     /// query fails.
     fn read(&self, chatuuid: &str) -> Result<Vec<crate::ChatMessage>, ErhLlmError> {
         let mut conn = self.get_connection()?;
-        // ORDER BY ensures chronological context; LIMIT caps token usage.
-        let result: Vec<(String, String, String, String)> = conn.exec(
-            "SELECT username, user_message, bot_response, chatuuid \
-             FROM chat_history WHERE chatuuid = ? \
-             ORDER BY timestamp ASC LIMIT 40",
-            (chatuuid,),
-        )?;
-        let result: Vec<ChatMessage> = result.into_iter()
+        let newest_first: Vec<(String, String, String, String)> = conn.exec(RECENT_HISTORY_SQL, (chatuuid, HISTORY_LIMIT as u64))?;
+        let result: Vec<ChatMessage> = chronological(newest_first)
+            .into_iter()
             .map(|mut row| {
                 // Strip think-block content that may have been stored before
                 // the streaming filter was in place.
@@ -140,5 +154,24 @@ impl HistoryTrait for MysqlHistory {
             (feedback, message_id),
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The query selects the newest rows, limited by a bound parameter.
+    #[test]
+    fn query_takes_newest_rows() {
+        assert!(RECENT_HISTORY_SQL.contains("ORDER BY timestamp DESC, id DESC"));
+        assert!(RECENT_HISTORY_SQL.ends_with("LIMIT ?"));
+    }
+
+    /// Newest-first rows come back oldest-first.
+    #[test]
+    fn rows_are_returned_chronologically() {
+        assert_eq!(chronological(vec![3, 2, 1]), vec![1, 2, 3]);
+        assert!(chronological(Vec::<i32>::new()).is_empty());
     }
 }
