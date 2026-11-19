@@ -20,7 +20,12 @@
 //! - **Cancellation** — dropping the [`acquire`](GenerationGate::acquire)
 //!   future (client went away while queued) or the granted
 //!   [`GenerationWaiter`] (generation finished/aborted) frees the slot for the
-//!   next waiter automatically.
+//!   next waiter automatically. Setting the caller's flag passed to
+//!   [`acquire_with_stop`](GenerationGate::acquire_with_stop) while queued
+//!   returns [`ErhLlmError::Cancelled`] within ~50 ms. The gate does not stop a
+//!   running generation itself: generation loops poll the caller's flag
+//!   (`Query::cancel`), and native callers move the waiter into the blocking
+//!   generation task so the slot is freed only when llama.cpp has stopped.
 //!
 //! The gate does not execute anything; callers acquire a turn, run the model
 //! call under the model's own `generation_lock` as before, then drop the
@@ -54,6 +59,9 @@ use std::time::{Duration, Instant};
 
 use crate::errors::{ErhLlmError, Result};
 use crate::rate::TokenBucket;
+
+/// How often a queued request re-checks its caller's cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Request priority: interactive traffic is served before batch work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -288,9 +296,14 @@ impl GenerationGate {
         struct QueueGuard {
             shared: Arc<Shared>,
             gate: Arc<GenerationGate>,
+            /// Cleared once the turn is handed to a `GenerationWaiter`.
+            armed: bool,
         }
         impl Drop for QueueGuard {
             fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
                 // Mark the entry stopped (reaped by the next gate operation).
                 // If the turn was granted before this future observed it, the
                 // grant already counted as in flight and nobody else will
@@ -346,6 +359,7 @@ impl GenerationGate {
             guard = Some(QueueGuard {
                 shared: Arc::clone(&shared),
                 gate: Arc::clone(self),
+                armed: true,
             });
         }
 
@@ -380,12 +394,17 @@ impl GenerationGate {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if shared.granted.load(Ordering::Acquire) {
-                    std::mem::forget(guard); // granted: guard must not stop us
+                    guard.armed = false; // granted: the waiter owns the turn now
                     return Ok(GenerationWaiter {
                         gate: Arc::clone(self),
                         shared,
                     });
                 }
+            }
+            // The caller cancelled while queued (e.g. client disconnect): leave now
+            // instead of sleeping out `max_wait`. The guard's Drop reaps the entry.
+            if shared.external.load(Ordering::Acquire) {
+                return Err(ErhLlmError::Cancelled);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -399,8 +418,10 @@ impl GenerationGate {
                 // We may have been granted between the last check and here.
                 if shared.granted.load(Ordering::Acquire) {
                     // The turn arrived in the race window: honour the grant
-                    // instead of leaking an in-flight slot.
-                    std::mem::forget(guard);
+                    // instead of leaking an in-flight slot. Clear the stop
+                    // flag set above: this turn is live.
+                    shared.stop.store(false, Ordering::Release);
+                    guard.armed = false;
                     return Ok(GenerationWaiter {
                         gate: Arc::clone(self),
                         shared,
@@ -413,7 +434,8 @@ impl GenerationGate {
                 ));
             }
             let notified = shared.notify.notified();
-            let nap = rate_wait.map_or(remaining, |w| w.min(remaining));
+            // The caller's cancel flag is a plain atomic with no wake-up, so poll it.
+            let nap = rate_wait.map_or(remaining, |w| w.min(remaining)).min(CANCEL_POLL);
             let _ = tokio::time::timeout(nap, notified).await;
         }
     }
@@ -451,11 +473,10 @@ impl GenerationGate {
 /// A granted generation turn.
 ///
 /// Dropping the waiter releases the turn (waking the next queued request) and
-/// sets the request's stop flag so an in-flight generation loop that polls it
-/// aborts at its next token boundary — an abandoned request does not keep
-/// burning GPU on a client that is already gone.
-/// While generation runs, [`GenerationWaiter::stop_flag`] can be handed to the
-/// generation loop for explicit cancellation (e.g. a client disconnect).
+/// sets the gate-owned stop flag ([`GenerationWaiter::stop_flag`]). Generation
+/// loops in this crate poll the *caller's* flag (`Query::cancel`), not this one;
+/// a caller that wants drop-to-stop must hand [`GenerationWaiter::stop_flag`] to
+/// its own loop. Hold the waiter for exactly as long as generation runs.
 #[derive(Debug)]
 pub struct GenerationWaiter {
     gate: Arc<GenerationGate>,
@@ -746,6 +767,36 @@ mod tests {
             Err(ErhLlmError::QueueFull) => panic!("stopped entry still held the capacity slot"),
             other => panic!("expected TimeoutError (accepted then timed out), got {other:?}"),
         }
+    }
+
+    /// Setting the caller's cancel flag while queued returns `Cancelled` promptly
+    /// (not after `max_wait`) and frees the waiting-room slot.
+    #[tokio::test]
+    async fn queued_cancel_returns_promptly() {
+        let g = gate(1, Duration::from_secs(30));
+        let _held = g.acquire(Priority::Interactive).await.expect("first");
+        let flag = Arc::new(AtomicBool::new(false));
+        let queued = tokio::spawn({
+            let (g, flag) = (Arc::clone(&g), Arc::clone(&flag));
+            async move { g.acquire_with_stop(Priority::Interactive, flag).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        flag.store(true, Ordering::Release);
+        let started = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(2), queued)
+            .await
+            .expect("cancel must not wait for max_wait")
+            .expect("join");
+        assert!(matches!(res, Err(ErhLlmError::Cancelled)), "got {res:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The slot in the (capacity 1) waiting room is free again.
+        let again = tokio::spawn({
+            let g = Arc::clone(&g);
+            async move { g.acquire(Priority::Interactive).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!again.is_finished(), "should be queued, not rejected");
+        again.abort();
     }
 
     /// A waiter whose generation handle is dropped releases the turn for the

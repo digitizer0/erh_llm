@@ -253,22 +253,93 @@ impl ThinkStreamFilter {
     }
 }
 
-/// Strips the `<think>…</think>` block from a model response and returns both parts.
+/// Strips every `<think>…</think>` block from a model response and returns both parts.
+///
+/// Handles the shapes generation can produce: one block before the answer; several
+/// blocks (a force-closed block that the model re-opened); a `</think>` without an
+/// opening tag (template-prefilled reasoning: everything before it is reasoning); and an
+/// unclosed `<think>` (generation stopped mid-reasoning: the rest is reasoning).
 ///
 /// # Returns
-/// `(thinking, answer)` where `thinking` is the reasoning content (if present)
-/// and `answer` is the final response text.
+/// `(thinking, answer)` where `thinking` joins all reasoning blocks (if any) and
+/// `answer` is the remaining text, trimmed.
 pub fn split_thinking(response: &str) -> (Option<String>, String) {
-    let think_start = "<think>";
-    let think_end = "</think>";
+    let mut thinking: Vec<String> = Vec::new();
+    let mut answer = String::new();
+    let mut rest = response;
 
-    if let Some(start) = response.find(think_start)
-        && let Some(end) = response.find(think_end) {
-            let thinking = response[start + think_start.len()..end].trim().to_string();
-            let answer = response[end + think_end.len()..].trim().to_string();
-            return (Some(thinking), answer);
+    // Prefilled reasoning: a close tag that comes before any open tag.
+    if let Some(end) = rest.find(THINK_CLOSE)
+        && rest.find(THINK_OPEN).is_none_or(|start| end < start)
+    {
+        thinking.push(rest[..end].trim().to_string());
+        rest = &rest[end + THINK_CLOSE.len()..];
+    }
+
+    while let Some(start) = rest.find(THINK_OPEN) {
+        answer.push_str(&rest[..start]);
+        let inner = &rest[start + THINK_OPEN.len()..];
+        match inner.find(THINK_CLOSE) {
+            Some(end) => {
+                thinking.push(inner[..end].trim().to_string());
+                rest = &inner[end + THINK_CLOSE.len()..];
+            }
+            None => {
+                thinking.push(inner.trim().to_string());
+                rest = "";
+            }
         }
+    }
+    answer.push_str(rest);
 
-    // No thinking block – the full response is the answer.
-    (None, response.trim().to_string())
+    let thinking: Vec<String> = thinking.into_iter().filter(|t| !t.is_empty()).collect();
+    let saw_block = response.contains(THINK_OPEN) || response.contains(THINK_CLOSE);
+    let thinking = if saw_block { Some(thinking.join("\n\n")) } else { None };
+    (thinking, answer.trim().to_string())
+}
+
+#[cfg(test)]
+mod split_thinking_tests {
+    use super::split_thinking;
+
+    /// The common case: one block, then the answer.
+    #[test]
+    fn single_block() {
+        assert_eq!(
+            split_thinking("<think>\nhmm\n</think>\n\nAnswer"),
+            (Some("hmm".to_string()), "Answer".to_string())
+        );
+    }
+
+    /// No tags: everything is the answer.
+    #[test]
+    fn no_block() {
+        assert_eq!(split_thinking(" plain "), (None, "plain".to_string()));
+    }
+
+    /// A close tag before any open tag (prefilled template) must not panic.
+    #[test]
+    fn close_before_open_does_not_panic() {
+        assert_eq!(
+            split_thinking("reasoning</think>Answer <think>more</think> tail"),
+            (Some("reasoning\n\nmore".to_string()), "Answer  tail".to_string())
+        );
+    }
+
+    /// A re-opened block is removed from the answer too.
+    #[test]
+    fn multiple_blocks() {
+        let (t, a) = split_thinking("<think>a</think>One <think>b</think>Two");
+        assert_eq!(t.as_deref(), Some("a\n\nb"));
+        assert_eq!(a, "One Two");
+    }
+
+    /// An unclosed block is reasoning, not answer.
+    #[test]
+    fn unclosed_block() {
+        assert_eq!(
+            split_thinking("<think>still thinking"),
+            (Some("still thinking".to_string()), String::new())
+        );
+    }
 }

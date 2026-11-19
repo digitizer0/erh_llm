@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
+use std::{collections::HashMap, future::Future, sync::Arc, time::{Duration, Instant}};
 use tokio::{sync::Mutex, task, time::sleep};
 
 use crate::errors::Result;
@@ -8,21 +8,132 @@ use crate::native::{MyLlamaCppConfig, NativeModel};
 /// Default time-to-live for cached models: 5 minutes (matching ollama's default)
 pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 
-/// A small async TTL cache for keeping loaded `NativeModel` instances alive
-/// (for example to retain GPU memory) for a limited time.
-pub struct ModelCache {
-    pub inner: Arc<Mutex<HashMap<String, (Arc<NativeModel>, Instant)>>>,
+/// A small async TTL cache with single-flight loading.
+///
+/// Concurrent misses for the same key wait for one load instead of each loading
+/// its own copy (a second copy of a GGUF model does not fit next to the first on
+/// a 12 GB card). Entries expire `ttl` after their last use and are dropped only
+/// when no caller holds the value any more.
+pub struct TtlCache<T> {
+    /// Cached values with their expiry instant.
+    pub inner: Arc<Mutex<HashMap<String, (Arc<T>, Instant)>>>,
+    /// Per-key load locks: held while a value for that key is being loaded.
+    loading: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// Cache of loaded native models, keyed by model path.
+pub type ModelCache = TtlCache<NativeModel>;
+
+impl<T: Send + Sync + 'static> Default for TtlCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Send + Sync + 'static> TtlCache<T> {
+    /// Create a new, empty cache.
+    pub fn new() -> Self {
+        Self { inner: Arc::new(Mutex::new(HashMap::new())), loading: Mutex::new(HashMap::new()) }
+    }
+
+    /// Returns the cached value for `key`, extending its expiry, if present.
+    ///
+    /// # Arguments
+    /// * `key` – cache key.
+    /// * `ttl` – new time-to-live counted from now.
+    async fn hit(&self, key: &str, ttl: Duration) -> Option<Arc<T>> {
+        let mut guard = self.inner.lock().await;
+        guard.get_mut(key).map(|(value, expiry)| {
+            *expiry = Instant::now() + ttl;
+            value.clone()
+        })
+    }
+
+    /// Returns the cached value for `key` or loads it exactly once.
+    ///
+    /// # Arguments
+    /// * `key`    – cache key.
+    /// * `ttl`    – time-to-live after the last use.
+    /// * `loader` – produces the value on a miss; only one loader per key runs at a
+    ///   time, and waiters re-check the cache before running their own. A failed load
+    ///   caches nothing, so the next caller retries.
+    ///
+    /// # Errors
+    /// Whatever `loader` returns.
+    pub async fn get_or_load<F, Fut>(&self, key: &str, ttl: Duration, loader: F) -> Result<Arc<T>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        if let Some(v) = self.hit(key, ttl).await {
+            return Ok(v);
+        }
+
+        let key_lock = {
+            let mut loading = self.loading.lock().await;
+            loading.entry(key.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        };
+        let _loading = key_lock.lock().await;
+
+        // Another caller may have finished loading while we waited for the key lock.
+        if let Some(v) = self.hit(key, ttl).await {
+            return Ok(v);
+        }
+
+        let value = Arc::new(loader().await?);
+        self.inner.lock().await.insert(key.to_string(), (value.clone(), Instant::now() + ttl));
+        self.spawn_expiry(key.to_string(), Arc::downgrade(&value), ttl);
+        Ok(value)
+    }
+
+    /// Spawns the task that evicts `key` once it has been idle for `ttl`.
+    ///
+    /// The task re-arms itself while the entry is being used (expiry extended) or
+    /// still held by a caller, and exits when the entry was removed or replaced.
+    ///
+    /// # Arguments
+    /// * `key`   – cache key.
+    /// * `value` – the inserted value, used to detect replacement.
+    /// * `ttl`   – idle time before eviction.
+    fn spawn_expiry(&self, key: String, value: std::sync::Weak<T>, ttl: Duration) {
+        let inner = self.inner.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        handle.spawn(async move {
+            let mut wait = ttl;
+            loop {
+                sleep(wait).await;
+                let mut guard = inner.lock().await;
+                let Some((current, expiry)) = guard.get(&key) else { return };
+                let same = value.upgrade().is_some_and(|v| Arc::ptr_eq(&v, current));
+                if !same {
+                    return;
+                }
+                let now = Instant::now();
+                if now < *expiry {
+                    wait = *expiry - now;
+                } else if Arc::strong_count(current) == 1 {
+                    guard.remove(&key);
+                    return;
+                } else {
+                    wait = ttl;
+                }
+            }
+        });
+    }
+
+    /// Force-remove a cached entry. If other `Arc` holders exist the underlying
+    /// value will not be dropped until those are released.
+    pub async fn release(&self, key: &str) {
+        let mut guard = self.inner.lock().await;
+        guard.remove(key);
+    }
 }
 
 impl ModelCache {
-    /// Create a new, empty cache.
-    pub fn new() -> Self {
-        Self { inner: Arc::new(Mutex::new(HashMap::new())) }
-    }
-
     /// Load a model (if not already present) and keep it in the cache for at least `ttl`.
     /// Returns an `Arc<NativeModel>` the caller can clone to extend lifetime beyond `ttl`.
-    /// If `ttl` is `None`, `DEFAULT_TTL` is used.
+    /// If `ttl` is `None`, `DEFAULT_TTL` is used. Concurrent calls for the same key load
+    /// the model once.
     pub async fn load_and_hold(
         &self,
         key: impl Into<String>,
@@ -31,45 +142,13 @@ impl ModelCache {
     ) -> Result<Arc<NativeModel>> {
         let key = key.into();
         let ttl = ttl.unwrap_or(DEFAULT_TTL);
-
-        // Fast path: return existing model and extend expiry
-        {
-            let mut guard = self.inner.lock().await;
-            if let Some((model, expiry)) = guard.get_mut(&key) {
-                *expiry = Instant::now() + ttl;
-                return Ok(model.clone());
-            }
-        }
-
-        // Load model in a blocking thread if the loader is synchronous
-        let loaded = task::spawn_blocking(move || NativeModel::load(config))
-            .await
-            .map_err(|e| crate::errors::ErhLlmError::Unknown(e.to_string()))?
-            .map_err(|e| e)?;
-
-        let arc = Arc::new(loaded);
-
-        // Insert into cache with expiry
-        {
-            let mut guard = self.inner.lock().await;
-            guard.insert(key.clone(), (arc.clone(), Instant::now() + ttl));
-        }
-
-        // Spawn a cleanup task that will remove the cache entry after ttl
-        // only if the cache is the sole owner (strong_count == 1) and the
-        // expiry has passed. This avoids dropping models still in use elsewhere.
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            sleep(ttl).await;
-            let mut guard = inner.lock().await;
-            if let Some((m, expiry)) = guard.get(&key) {
-                if Instant::now() >= *expiry && Arc::strong_count(m) == 1 {
-                    guard.remove(&key);
-                }
-            }
-        });
-
-        Ok(arc)
+        self.get_or_load(&key, ttl, || async move {
+            // The loader is synchronous and slow: keep it off the runtime workers.
+            task::spawn_blocking(move || NativeModel::load(config))
+                .await
+                .map_err(|e| crate::errors::ErhLlmError::Unknown(e.to_string()))?
+        })
+        .await
     }
 
     /// Convenience helper to mark a model as the "most-recent" model and keep
@@ -77,11 +156,65 @@ impl ModelCache {
     pub async fn load_most_recent(&self, config: MyLlamaCppConfig) -> Result<Arc<NativeModel>> {
         self.load_and_hold("most-recent", config, Some(DEFAULT_TTL)).await
     }
+}
 
-    /// Force-remove a cached model entry. If other `Arc` holders exist the
-    /// underlying model will not be dropped until those are released.
-    pub async fn release(&self, key: &str) {
-        let mut guard = self.inner.lock().await;
-        guard.remove(key);
+#[cfg(test)]
+mod single_flight_tests {
+    use super::TtlCache;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Concurrent misses for one key run the loader once and share the value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_misses_load_once() {
+        let cache = Arc::new(TtlCache::<u32>::new());
+        let loads = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let (cache, loads) = (cache.clone(), loads.clone());
+            handles.push(tokio::spawn(async move {
+                cache
+                    .get_or_load("m", Duration::from_secs(60), || async move {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(7)
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        let values: Vec<Arc<u32>> =
+            futures::future::join_all(handles).await.into_iter().map(|h| h.unwrap()).collect();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(values.iter().all(|v| Arc::ptr_eq(v, &values[0])));
+    }
+
+    /// A failed load caches nothing; the next call loads again.
+    #[tokio::test]
+    async fn failed_load_is_retried() {
+        let cache = TtlCache::<u32>::new();
+        let r = cache
+            .get_or_load("m", Duration::from_secs(60), || async {
+                Err(crate::errors::ErhLlmError::Unknown("boom".into()))
+            })
+            .await;
+        assert!(r.is_err());
+        let v = cache.get_or_load("m", Duration::from_secs(60), || async { Ok(3) }).await.unwrap();
+        assert_eq!(*v, 3);
+    }
+
+    /// An idle entry nobody holds is evicted after its TTL; a used one is kept.
+    #[tokio::test]
+    async fn idle_entry_expires() {
+        let cache = TtlCache::<u32>::new();
+        let ttl = Duration::from_millis(40);
+        drop(cache.get_or_load("idle", ttl, || async { Ok(1) }).await.unwrap());
+        let held = cache.get_or_load("held", ttl, || async { Ok(2) }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let guard = cache.inner.lock().await;
+        assert!(!guard.contains_key("idle"));
+        assert!(guard.contains_key("held"));
+        drop(held);
     }
 }

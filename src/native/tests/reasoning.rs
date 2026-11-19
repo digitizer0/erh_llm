@@ -47,11 +47,12 @@ mod tests {
 
     #[test]
     fn test_split_thinking_multiple_blocks() {
-        // Should only extract the first thinking block
+        // Every block is reasoning (a force-closed block the model re-opened must
+        // not leak into the answer).
         let resp = "<think>First thought</think>Answer<think>Second thought</think>More answer";
         let (thinking, answer) = split_thinking(resp);
-        assert_eq!(thinking, Some("First thought".to_string()));
-        assert_eq!(answer, "Answer<think>Second thought</think>More answer");
+        assert_eq!(thinking, Some("First thought\n\nSecond thought".to_string()));
+        assert_eq!(answer, "AnswerMore answer");
     }
 
     #[test]
@@ -64,10 +65,11 @@ mod tests {
 
     #[test]
     fn test_split_thinking_case_sensitive() {
+        // Upper-case tags are not tags: they stay in the answer text.
         let resp = "<THINK>Not found</THINK><think>Found</think>Answer";
         let (thinking, answer) = split_thinking(resp);
         assert_eq!(thinking, Some("Found".to_string()));
-        assert_eq!(answer, "Answer");
+        assert_eq!(answer, "<THINK>Not found</THINK>Answer");
     }
 
     #[test]

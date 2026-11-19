@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::errors::{ErhLlmError, Result};
 
 use super::chat::ChatMessage;
-use super::model::{NativeModel, SamplingOverrides};
+use super::model::{GenerationStats, NativeModel, SamplingOverrides};
+use crate::gate::{GenerationGate, GenerationWaiter, Priority};
 use super::reasoning::{ReasoningMode, ThinkStreamFilter, THINK_PREFIX};
 
 #[cfg(feature = "tools")]
@@ -98,6 +99,79 @@ impl ToolCallStreamFilter {
     }
 }
 
+/// Admission for one native generation round.
+///
+/// Each round acquires its own turn from `gate` and holds it only while the model
+/// generates: the turn is moved into the blocking generation task (so a dropped
+/// caller cannot free the slot while llama.cpp is still running) and released
+/// before tools execute (so a slow tool does not block other requests, and a tool
+/// that calls back into the model cannot deadlock on the slot it holds).
+#[derive(Clone)]
+pub(crate) struct Admission {
+    /// The native provider's gate.
+    pub gate: Arc<GenerationGate>,
+    /// Priority class of this request.
+    pub priority: Priority,
+}
+
+impl Admission {
+    /// Acquires one turn; the caller's `cancel` flag is shared with the queue entry,
+    /// so setting it while queued returns [`ErhLlmError::Cancelled`] promptly.
+    async fn turn(&self, cancel: &Arc<AtomicBool>) -> Result<GenerationWaiter> {
+        self.gate.acquire_with_stop(self.priority, Arc::clone(cancel)).await
+    }
+}
+
+/// How a turn treats tool calls.
+pub(crate) enum ToolMode<'a> {
+    /// Execute calls against a registry (server-side loop, web UI agent). `None`
+    /// means no tools: one plain round.
+    #[cfg(feature = "tools")]
+    Registry(Option<&'a ComponentRegistry>),
+    /// Offer the caller's tools and return the model's calls unexecuted after one
+    /// round (the client owns the tool loop, e.g. facade traffic).
+    #[cfg(feature = "tools")]
+    PassThrough(Vec<Tool>),
+    /// No tools at all.
+    #[allow(dead_code)]
+    None(std::marker::PhantomData<&'a ()>),
+}
+
+impl ToolMode<'_> {
+    /// Tools offered to the model in every round but the last.
+    #[cfg(feature = "tools")]
+    fn tools(&self) -> Vec<Tool> {
+        match self {
+            ToolMode::Registry(c) => c.map(|c| c.native_tools()).unwrap_or_default(),
+            ToolMode::PassThrough(t) => t.clone(),
+            ToolMode::None(_) => Vec::new(),
+        }
+    }
+
+    /// The registry to execute calls against, when this mode runs a loop.
+    #[cfg(feature = "tools")]
+    fn registry(&self) -> Option<&ComponentRegistry> {
+        match self {
+            ToolMode::Registry(c) => *c,
+            _ => None,
+        }
+    }
+
+    /// True when the model's calls are returned to the caller.
+    #[cfg(feature = "tools")]
+    fn passes_through(&self) -> bool {
+        matches!(self, ToolMode::PassThrough(_))
+    }
+}
+
+/// Result of a turn: the final assistant message plus the last round's statistics.
+pub(crate) struct TurnReply {
+    /// The assistant message (with `tool_calls` only in pass-through mode).
+    pub message: ChatMessage,
+    /// Real token counts and timings of the last generation round.
+    pub stats: Option<GenerationStats>,
+}
+
 /// Runs the tools requested by `reply` and appends the results to `messages`.
 ///
 /// # Arguments
@@ -124,33 +198,68 @@ async fn execute_calls(
     }
 }
 
+/// Decides what happens after a round: `Some(reply)` ends the turn, `None` means the
+/// calls were executed and another round follows.
+///
+/// # Arguments
+/// * `mode`     – the turn's tool mode.
+/// * `reply`    – the round's assistant message.
+/// * `round`    – zero-based round index.
+/// * `messages` – the conversation; receives the reply and tool results when looping.
+#[allow(unused_mut, unused_variables)]
+async fn after_round(
+    mode: &ToolMode<'_>,
+    mut reply: ChatMessage,
+    round: usize,
+    messages: &mut Vec<ChatMessage>,
+) -> Option<ChatMessage> {
+    #[cfg(feature = "tools")]
+    {
+        if mode.passes_through() {
+            return Some(reply);
+        }
+        if let Some(components) = mode.registry() {
+            let has_calls = reply.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+            if has_calls && round < MAX_TOOL_ROUNDS {
+                execute_calls(components, reply, messages).await;
+                return None;
+            }
+        }
+        reply.tool_calls = None;
+    }
+    Some(reply)
+}
+
 /// Generates one assistant turn, executing tool calls until a plain-text answer arrives.
 ///
 /// # Arguments
-/// * `model`      – the loaded model (shared, generation is serialized inside it).
-/// * `messages`   – the conversation up to and including the latest user turn.
-/// * `components` – tool registry; `None` or an empty registry means a single plain round.
-/// * `reasoning`  – reasoning mode for this call.
-/// * `max_think`  – reasoning token budget (`0` = unlimited).
-/// * `cancel`     – stop flag polled between tokens and between rounds.
-/// * `sampling`   – per-call sampling overrides.
+/// * `model`     – the loaded model (shared, generation is serialized inside it).
+/// * `messages`  – the conversation up to and including the latest user turn.
+/// * `mode`      – tool handling (registry loop, pass-through, or none).
+/// * `reasoning` – reasoning mode for this call.
+/// * `max_think` – reasoning token budget (`0` = unlimited).
+/// * `cancel`    – stop flag polled between tokens and between rounds.
+/// * `sampling`  – per-call sampling overrides.
+/// * `admission` – gate used to acquire a turn per round.
 ///
 /// # Returns
-/// The final assistant message; its `tool_calls` is `None` unless no registry was supplied.
+/// The final assistant message and the last round's statistics.
 ///
 /// # Errors
-/// Inference errors, [`ErhLlmError::Cancelled`], or a failed blocking task.
+/// Inference errors, [`ErhLlmError::Cancelled`], gate errors, or a failed blocking task.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn chat(
     model: Arc<NativeModel>,
     mut messages: Vec<ChatMessage>,
-    #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
+    mode: ToolMode<'_>,
     reasoning: ReasoningMode,
     max_think: u32,
     cancel: Arc<AtomicBool>,
     sampling: SamplingOverrides,
-) -> Result<ChatMessage> {
+    admission: Admission,
+) -> Result<TurnReply> {
     #[cfg(feature = "tools")]
-    let tools: Vec<Tool> = components.map(|c| c.native_tools()).unwrap_or_default();
+    let tools: Vec<Tool> = mode.tools();
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if cancel.load(Ordering::Acquire) {
@@ -159,12 +268,14 @@ pub(crate) async fn chat(
         #[cfg(feature = "tools")]
         let round_tools: Vec<Tool> = if round < MAX_TOOL_ROUNDS { tools.clone() } else { Vec::new() };
 
+        let turn = admission.turn(&cancel).await?;
         let (m, msgs, r, c) = (Arc::clone(&model), messages.clone(), reasoning.clone(), Arc::clone(&cancel));
         // The llama.cpp call is synchronous and can take tens of seconds: keep it off the
-        // runtime workers.
-        #[allow(unused_mut)]
-        let mut reply = tokio::task::spawn_blocking(move || {
-            m.chat_with_reasoning_stoppable(
+        // runtime workers. The turn moves into the task, so it is released only when the
+        // generation has really stopped, even if this future is dropped meanwhile.
+        let (reply, stats) = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let reply = m.chat_with_reasoning_stoppable(
                 &msgs,
                 #[cfg(feature = "tools")]
                 &round_tools,
@@ -172,21 +283,16 @@ pub(crate) async fn chat(
                 max_think,
                 Some(&c),
                 Some(&sampling),
-            )
+            );
+            (reply, m.last_stats())
         })
         .await
-        .map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
+        .map_err(|e| ErhLlmError::Unknown(e.to_string()))?;
+        let reply = reply?;
 
-        #[cfg(feature = "tools")]
-        if let Some(components) = components {
-            let has_calls = reply.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
-            if has_calls && round < MAX_TOOL_ROUNDS {
-                execute_calls(components, reply, &mut messages).await;
-                continue;
-            }
-            reply.tool_calls = None;
+        if let Some(message) = after_round(&mode, reply, round, &mut messages).await {
+            return Ok(TurnReply { message, stats });
         }
-        return Ok(reply);
     }
     Err(ErhLlmError::Unknown("tool loop ended without an answer".into()))
 }
@@ -194,8 +300,9 @@ pub(crate) async fn chat(
 /// Streaming variant of [`chat`].
 ///
 /// Reasoning and answer text are streamed to `on_chunk` as in plain streaming (reasoning
-/// chunks prefixed with [`THINK_PREFIX`]); `<tool_call>` markup is never forwarded. Text of
-/// every round is streamed, including text the model writes before a tool call.
+/// chunks prefixed with [`THINK_PREFIX`]); `<tool_call>` markup is never forwarded (in
+/// pass-through mode the calls come back in the returned message instead). Text of every
+/// round is streamed, including text the model writes before a tool call.
 ///
 /// # Arguments
 /// * `multi_thread` – run the synchronous generation via `block_in_place` (only valid on a
@@ -205,20 +312,22 @@ pub(crate) async fn chat(
 /// Other arguments and the result are as for [`chat`].
 ///
 /// # Errors
-/// Inference errors or [`ErhLlmError::Cancelled`].
+/// Inference errors, gate errors or [`ErhLlmError::Cancelled`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn chat_stream(
     model: Arc<NativeModel>,
     mut messages: Vec<ChatMessage>,
-    #[cfg(feature = "tools")] components: Option<&ComponentRegistry>,
+    mode: ToolMode<'_>,
     reasoning: &ReasoningMode,
     max_think: u32,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     sampling: &SamplingOverrides,
     multi_thread: bool,
+    admission: Admission,
     on_chunk: &mut (dyn FnMut(String) + Send),
-) -> Result<ChatMessage> {
+) -> Result<TurnReply> {
     #[cfg(feature = "tools")]
-    let tools: Vec<Tool> = components.map(|c| c.native_tools()).unwrap_or_default();
+    let tools: Vec<Tool> = mode.tools();
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if cancel.load(Ordering::Acquire) {
@@ -227,6 +336,8 @@ pub(crate) async fn chat_stream(
         #[cfg(feature = "tools")]
         let round_tools: Vec<Tool> = if round < MAX_TOOL_ROUNDS { tools.clone() } else { Vec::new() };
 
+        // Held for this round's generation only; released before tools execute.
+        let turn = admission.turn(cancel).await?;
         let mut think = ThinkStreamFilter::new();
         let mut hider = ToolCallStreamFilter::new();
         let mut run = || {
@@ -237,29 +348,23 @@ pub(crate) async fn chat_stream(
                 &round_tools,
                 reasoning,
                 max_think,
-                Some(cancel),
+                Some(cancel.as_ref()),
                 Some(sampling),
             )
         };
-        #[allow(unused_mut)]
-        let mut reply = if multi_thread {
+        let reply = if multi_thread {
             tokio::task::block_in_place(run)?
         } else {
             run()?
         };
+        let stats = model.last_stats();
+        drop(turn);
         think.finish(&mut |c| hider.accept(c, &mut *on_chunk));
         hider.finish(&mut *on_chunk);
 
-        #[cfg(feature = "tools")]
-        if let Some(components) = components {
-            let has_calls = reply.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
-            if has_calls && round < MAX_TOOL_ROUNDS {
-                execute_calls(components, reply, &mut messages).await;
-                continue;
-            }
-            reply.tool_calls = None;
+        if let Some(message) = after_round(&mode, reply, round, &mut messages).await {
+            return Ok(TurnReply { message, stats });
         }
-        return Ok(reply);
     }
     Err(ErhLlmError::Unknown("tool loop ended without an answer".into()))
 }

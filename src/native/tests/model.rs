@@ -129,7 +129,7 @@ mod tests {
     fn test_prompt_building_edge_cases() {
         // Test prompt building with various message combinations
         let config = LlamaCppConfig::default();
-        let model = NativeModel { config, inner: unsafe { std::mem::zeroed() }, generation_lock: std::sync::Mutex::new(()), last_stats: std::sync::Mutex::new(None) }; // Mock for testing
+        let model = NativeModel { config, inner: unsafe { std::mem::zeroed() }, generation_lock: std::sync::Mutex::new(()), last_stats: std::sync::Mutex::new(None), think_prefill: false }; // Mock for testing
 
         // Empty messages
         let result = model.build_prompt(&[], &[]);
@@ -166,7 +166,7 @@ mod tests {
     #[cfg(feature = "native")]
     fn test_prompt_with_tools() {
         let config = LlamaCppConfig::default();
-        let model = NativeModel { config, inner: unsafe { std::mem::zeroed() }, generation_lock: std::sync::Mutex::new(()), last_stats: std::sync::Mutex::new(None) }; // Mock for testing
+        let model = NativeModel { config, inner: unsafe { std::mem::zeroed() }, generation_lock: std::sync::Mutex::new(()), last_stats: std::sync::Mutex::new(None), think_prefill: false }; // Mock for testing
 
         let tool = Tool::new(
             "test_tool",
@@ -197,7 +197,7 @@ mod tests {
         let mut config = LlamaCppConfig::default();
         config.reasoning = ReasoningMode::Enabled;
 
-        let model = NativeModel { config, inner: unsafe { std::mem::zeroed() }, generation_lock: std::sync::Mutex::new(()), last_stats: std::sync::Mutex::new(None) };
+        let model = NativeModel { config, inner: unsafe { std::mem::zeroed() }, generation_lock: std::sync::Mutex::new(()), last_stats: std::sync::Mutex::new(None), think_prefill: false };
         let messages = vec![ChatMessage::system("Test")];
 
         let result = model.build_prompt(&messages, &[]);
@@ -208,7 +208,7 @@ mod tests {
         // Test disabled reasoning
         let mut config = LlamaCppConfig::default();
         config.reasoning = ReasoningMode::Disabled;
-        let model = NativeModel { config, inner: unsafe { std::mem::zeroed() }, generation_lock: std::sync::Mutex::new(()), last_stats: std::sync::Mutex::new(None) };
+        let model = NativeModel { config, inner: unsafe { std::mem::zeroed() }, generation_lock: std::sync::Mutex::new(()), last_stats: std::sync::Mutex::new(None), think_prefill: false };
         let result = model.build_prompt(&messages, &[]);
         assert!(result.is_ok());
         let prompt = result.unwrap();

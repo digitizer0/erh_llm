@@ -186,6 +186,21 @@ fn parse_tool_call_block(block: &str, index: usize, tools: &[Tool]) -> Option<To
         return Some(call);
     }
 
+    // `<name>NAME</name>` with optional `<arguments>{json}</arguments>` (seen in the wild).
+    if !trimmed.contains(FUNCTION_OPEN)
+        && let Some(name) = between(trimmed, "<name>", "</name>")
+    {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let arguments = between(trimmed, "<arguments>", "</arguments>")
+            .map(|a| coerce_argument(a, None))
+            .filter(|a| !a.is_string())
+            .unwrap_or_else(|| serde_json::json!({}));
+        return Some(ToolCall { id: format!("call_{index}"), name: name.to_string(), arguments });
+    }
+
     let after = &trimmed[trimmed.find(FUNCTION_OPEN)? + FUNCTION_OPEN.len()..];
     let name_end = after.find('>')?;
     let name = after[..name_end].trim();
@@ -193,7 +208,8 @@ fn parse_tool_call_block(block: &str, index: usize, tools: &[Tool]) -> Option<To
         return None;
     }
     let body_all = &after[name_end + 1..];
-    let body = &body_all[..body_all.find(FUNCTION_CLOSE)?];
+    // An unterminated function (generation cut off) is parsed up to the end.
+    let body = &body_all[..body_all.find(FUNCTION_CLOSE).unwrap_or(body_all.len())];
 
     let properties = tools
         .iter()
@@ -207,7 +223,9 @@ fn parse_tool_call_block(block: &str, index: usize, tools: &[Tool]) -> Option<To
         let Some(key_end) = after.find('>') else { break };
         let key = after[..key_end].trim();
         let value_all = &after[key_end + 1..];
-        let Some(value_end) = value_all.find(PARAMETER_CLOSE) else { break };
+        // A parameter cut off mid-value would hand the caller a half-written
+        // argument: drop the whole call instead.
+        let value_end = value_all.find(PARAMETER_CLOSE)?;
         let raw_value = &value_all[..value_end];
         let raw_value = raw_value.strip_prefix('\n').unwrap_or(raw_value);
         let raw_value = raw_value.strip_suffix('\n').unwrap_or(raw_value);
@@ -221,6 +239,13 @@ fn parse_tool_call_block(block: &str, index: usize, tools: &[Tool]) -> Option<To
         name: name.to_string(),
         arguments: serde_json::Value::Object(args),
     })
+}
+
+/// Returns the text between the first `open` and the following `close`, if both exist.
+fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = s.find(open)? + open.len();
+    let end = s[start..].find(close)? + start;
+    Some(&s[start..end])
 }
 
 /// Convert a raw parameter string to a JSON value according to its schema type.
@@ -272,11 +297,20 @@ impl ToolCall {
     pub fn from_json_str(s: &str) -> crate::errors::Result<Self> {
         let v: serde_json::Value = serde_json::from_str(s)
             .map_err(|e| crate::errors::ErhLlmError::ConfigError(e.to_string()))?;
-        let name = v["name"]
+        // Accept the flat `{"name", "arguments"}` and the nested OpenAI
+        // `{"function": {"name", "arguments"}}` shapes.
+        let f = v.get("function").filter(|f| f.is_object()).unwrap_or(&v);
+        let name = f["name"]
             .as_str()
             .ok_or_else(|| crate::errors::ErhLlmError::ConfigError("Missing 'name' field in tool call".into()))?
             .to_string();
-        let arguments = v["arguments"].clone();
+        // Arguments may be an object or a JSON-encoded string; missing means none.
+        let arguments = match f.get("arguments").or_else(|| f.get("parameters")) {
+            Some(serde_json::Value::String(s)) => serde_json::from_str(s)
+                .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+            Some(serde_json::Value::Null) | None => serde_json::json!({}),
+            Some(other) => other.clone(),
+        };
         let id = v["id"]
             .as_str()
             .unwrap_or("call_0")

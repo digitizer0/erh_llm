@@ -49,6 +49,11 @@ pub enum ErhLlmError {
     #[error("Generation cancelled")]
     Cancelled,
 
+    /// The prompt does not fit the model's context window, even after trimming
+    /// older turns (facades map this to `context_length_exceeded`).
+    #[error("Context exceeded: {0}")]
+    ContextExceeded(String),
+
     /// A Tiberius (MSSQL) database error.
     #[cfg(feature = "mssql_hist")]
     #[error("MSSQL error: {0}")]

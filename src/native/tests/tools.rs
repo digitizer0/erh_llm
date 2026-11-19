@@ -272,3 +272,64 @@ mod qwen35_format_tests {
         assert_eq!(parsed[0].arguments, call.arguments);
     }
 }
+
+/// Formats ported from the Ullabella facade parser (which is now gone).
+#[cfg(feature = "tools")]
+mod facade_formats {
+    use crate::native::tool::parse_tool_calls;
+    use serde_json::json;
+
+    /// `<name>` form with no arguments (seen leaking into a chat).
+    #[test]
+    fn name_tag_form() {
+        let (_, calls) = parse_tool_calls("<tool_call>\n<name>index_status</name>\n</tool_call>", &[]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "index_status");
+        assert_eq!(calls[0].arguments, json!({}));
+    }
+
+    /// `<name>` form with JSON arguments.
+    #[test]
+    fn name_tag_form_with_arguments() {
+        let (_, calls) = parse_tool_calls(
+            "<tool_call><name>search</name><arguments>{\"q\": \"x\"}</arguments></tool_call>",
+            &[],
+        );
+        assert_eq!(calls[0].arguments, json!({"q": "x"}));
+    }
+
+    /// JSON bodies: flat, and nested with string-encoded arguments and an id.
+    #[test]
+    fn json_variants() {
+        let (_, calls) = parse_tool_calls(
+            "<tool_call>{\"name\": \"a\", \"arguments\": {\"x\": 1}}</tool_call>\
+             <tool_call>{\"id\": \"z\", \"function\": {\"name\": \"b\", \"arguments\": \"{\\\"y\\\": 2}\"}}</tool_call>",
+            &[],
+        );
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments, json!({"x": 1}));
+        assert_eq!(calls[1].id, "z");
+        assert_eq!(calls[1].name, "b");
+        assert_eq!(calls[1].arguments, json!({"y": 2}));
+    }
+
+    /// An unterminated block and function (generation cut off) are still parsed.
+    #[test]
+    fn unterminated_function() {
+        let (text, calls) = parse_tool_calls("Lead.\n<tool_call>\n<function=ping>\n", &[]);
+        assert_eq!(text, "Lead.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "ping");
+    }
+
+    /// Native form with untyped parameters parses numbers without a schema? No:
+    /// without a schema only objects/arrays are parsed, scalars stay strings.
+    #[test]
+    fn native_form_without_schema() {
+        let (_, calls) = parse_tool_calls(
+            "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>",
+            &[],
+        );
+        assert_eq!(calls[0].arguments, json!({"path": "src/main.rs"}));
+    }
+}

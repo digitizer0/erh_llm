@@ -709,16 +709,6 @@ impl Query {
                 let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300)); // Default 5 minutes
                 let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
 
-                // Admission gate: bounded, prioritized queue above the model's
-                // internal serialization. QueueFull/TimeoutError propagate to
-                // the caller (facades map them to 503); dropping the waiter on
-                // scope exit releases the turn and stops the generation.
-                // The gate shares this query's cancel flag.
-                let gate = crate::gate::global_gate();
-                let _turn = gate
-                    .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
-                    .await?;
-
                 let mut session = ChatSession::with_system(&system);
                 for h in &history {
                     session.push_user(&h.user_message);
@@ -732,21 +722,24 @@ impl Query {
                 let messages = session.messages().to_vec();
                 let reasoning = qwen_config.reasoning.clone();
                 let max_think = qwen_config.max_think_tokens;
+                // Admission happens per generation round inside `agent::chat`
+                // (QueueFull/TimeoutError propagate; facades map them to 503/504).
                 let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
                 let response = crate::native::agent::chat(
                     std::sync::Arc::clone(&model),
                     messages,
-                    #[cfg(feature = "tools")] self.components.as_ref(),
+                    self.tool_mode(),
                     reasoning,
                     max_think,
                     Arc::clone(&self.cancel),
                     self.sampling,
+                    self.native_admission(),
                 )
                 .await;
                 abandon.disarm();
                 let response = response?;
-                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
-                response.content
+                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = response.stats;
+                response.message.content
             }
             // For other backends fall back to a single concatenated prompt.
             _ => {
@@ -813,14 +806,6 @@ impl Query {
                 let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300)); // Default 5 minutes
                 let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
 
-                // Admission gate (see the identical arm in send_raw_with_system).
-                // The gate shares this query's cancel flag: `Query::cancel` and
-                // gate-driven cancellation (dropped waiter) both stop the loop.
-                let gate = crate::gate::global_gate();
-                let _turn = gate
-                    .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
-                    .await?;
-
                 let mut session = ChatSession::new();
                 for h in &history {
                     session.push_user(&h.user_message);
@@ -830,21 +815,24 @@ impl Query {
                 let messages = session.messages().to_vec();
                 let reasoning = qwen_config.reasoning.clone();
                 let max_think = qwen_config.max_think_tokens;
+                // Admission happens per generation round inside `agent::chat`
+                // (QueueFull/TimeoutError propagate; facades map them to 503/504).
                 let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
                 let response = crate::native::agent::chat(
                     std::sync::Arc::clone(&model),
                     messages,
-                    #[cfg(feature = "tools")] self.components.as_ref(),
+                    self.tool_mode(),
                     reasoning,
                     max_think,
                     Arc::clone(&self.cancel),
                     self.sampling,
+                    self.native_admission(),
                 )
                 .await;
                 abandon.disarm();
                 let response = response?;
-                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
-                response.content
+                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = response.stats;
+                response.message.content
             }
             #[cfg(not(feature = "mistral"))]
             LLM::MistralAI(..) => {
@@ -863,6 +851,106 @@ impl Query {
         };
         debug!("Received response: {resp}");
         Ok(resp)
+    }
+
+    /// Tool handling for this query's server-side loop (registered components).
+    #[cfg(feature = "native")]
+    fn tool_mode(&self) -> crate::native::agent::ToolMode<'_> {
+        #[cfg(feature = "tools")]
+        {
+            crate::native::agent::ToolMode::Registry(self.components.as_ref())
+        }
+        #[cfg(not(feature = "tools"))]
+        {
+            crate::native::agent::ToolMode::None(std::marker::PhantomData)
+        }
+    }
+
+    /// The native gate and this query's priority, for per-round admission.
+    #[cfg(feature = "native")]
+    fn native_admission(&self) -> crate::native::agent::Admission {
+        crate::native::agent::Admission { gate: crate::gate::global_gate(), priority: self.priority }
+    }
+
+    /// Runs one native assistant turn over a caller-built conversation, passing tool
+    /// calls through instead of executing them.
+    ///
+    /// This is the message-level path for clients that own the tool loop (the Ollama /
+    /// OpenAI facades): the conversation keeps its real roles (system, user, assistant
+    /// with tool calls, tool results), the client's tools are offered with their own
+    /// schemas, and the model's calls come back in [`native::chat::ChatMessage::tool_calls`]
+    /// together with the reasoning in `reasoning`. No registered component is executed,
+    /// no history is read or written, and `setup` / `context` are ignored.
+    ///
+    /// # Arguments
+    /// * `messages` – the full conversation, including any system message.
+    /// * `tools`    – the client's tool definitions (empty for plain chat).
+    /// * `on_chunk` – `Some` to stream: receives answer text and
+    ///   [`native::reasoning::THINK_PREFIX`]-prefixed reasoning chunks; `<tool_call>`
+    ///   markup is never forwarded. `None` generates without streaming.
+    ///
+    /// # Returns
+    /// The assistant message (content, `reasoning`, `tool_calls`).
+    ///
+    /// # Errors
+    /// [`ErhLlmError::ConfigError`] for a non-native connection; gate errors
+    /// (`QueueFull`, `TimeoutError`), [`ErhLlmError::Cancelled`],
+    /// [`ErhLlmError::ContextExceeded`] or inference errors.
+    #[cfg(all(feature = "native", feature = "tools"))]
+    pub async fn native_turn(
+        &mut self,
+        messages: Vec<crate::native::chat::ChatMessage>,
+        tools: Vec<crate::native::tool::Tool>,
+        on_chunk: Option<&mut (dyn FnMut(String) + Send)>,
+    ) -> Result<crate::native::chat::ChatMessage> {
+        let LLM::Native(qwen_config) = &self.connection else {
+            return Err(ErhLlmError::ConfigError("native_turn requires a native connection".into()));
+        };
+        let qwen_config = qwen_config.clone();
+        let model_cache = self.model_cache.as_ref().expect("ModelCache not initialized");
+        let model_key = qwen_config.model_path.to_string_lossy().into_owned();
+        let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300));
+        let model = model_cache.load_and_hold(model_key, qwen_config.clone(), Some(ttl)).await?;
+        let mode = crate::native::agent::ToolMode::PassThrough(tools);
+
+        let reply = match on_chunk {
+            Some(on_chunk) => {
+                let multi_thread = tokio::runtime::Handle::try_current()
+                    .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+                    .unwrap_or(false);
+                crate::native::agent::chat_stream(
+                    Arc::clone(&model),
+                    messages,
+                    mode,
+                    &qwen_config.reasoning,
+                    qwen_config.max_think_tokens,
+                    &self.cancel,
+                    &self.sampling,
+                    multi_thread,
+                    self.native_admission(),
+                    on_chunk,
+                )
+                .await?
+            }
+            None => {
+                let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
+                let reply = crate::native::agent::chat(
+                    Arc::clone(&model),
+                    messages,
+                    mode,
+                    qwen_config.reasoning.clone(),
+                    qwen_config.max_think_tokens,
+                    Arc::clone(&self.cancel),
+                    self.sampling,
+                    self.native_admission(),
+                )
+                .await;
+                abandon.disarm();
+                reply?
+            }
+        };
+        *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = reply.stats;
+        Ok(reply.message)
     }
 
     /// Provider-agnostic streaming chat.
@@ -959,16 +1047,8 @@ impl Query {
                 // Ollama path), hiding `<tool_call>` markup and running registered tools
                 // between generation rounds.
 
-                // Admission gate: bounded, prioritized queue above the model's
-                // internal serialization. The granted turn lives for the whole
-                // stream; dropping it on scope exit frees the slot for the next
-                // request and stops the generation loop. The gate shares this
-                // query's cancel flag, so `Query::cancel` stops the stream too.
-                let gate = crate::gate::global_gate();
-                let _turn = gate
-                    .acquire_with_stop(self.priority, Arc::clone(&self.cancel))
-                    .await?;
-
+                // Admission happens per generation round inside
+                // `agent::chat_stream`; `Query::cancel` stops the stream.
                 // `chat_stream` is a synchronous llama.cpp loop. Run it via
                 // `block_in_place` on a multi-thread runtime so the worker's other
                 // tasks (e.g. flushing `on_chunk` output to the client) keep running
@@ -979,17 +1059,18 @@ impl Query {
                 let response = crate::native::agent::chat_stream(
                     std::sync::Arc::clone(&model),
                     session.messages().to_vec(),
-                    #[cfg(feature = "tools")] self.components.as_ref(),
+                    self.tool_mode(),
                     &qwen_config.reasoning,
                     qwen_config.max_think_tokens,
                     &self.cancel,
                     &self.sampling,
                     multi_thread,
+                    self.native_admission(),
                     on_chunk,
                 )
                 .await?;
-                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = model.last_stats();
-                response.content
+                *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = response.stats;
+                response.message.content
             }
             _ => {
                 // Fallback: non-streaming execute, emit as a single chunk

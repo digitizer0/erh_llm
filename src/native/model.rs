@@ -20,20 +20,91 @@ const NO_THINK_HINT: &str = "/no_think";
 /// Qwen3.5-style models skip the thinking step.
 const EMPTY_THINK_BLOCK: &str = "<think>\n\n</think>\n\n";
 
+/// Opening of a reasoning block that the chat template writes for the model.
+const THINK_PREFILL: &str = "<think>\n";
+
 /// Text that must follow the assistant marker to start generation in the requested mode.
 ///
 /// # Arguments
 /// * `reasoning_hint` – the system hint selected by the reasoning mode, if any.
+/// * `think_prefill`  – true when the model's chat template opens the reasoning block
+///   itself (`<|im_start|>assistant\n<think>\n`), so the model never emits `<think>`.
 ///
 /// # Returns
-/// An empty think block when reasoning is explicitly disabled (`/no_think`), otherwise
-/// an empty string so `Auto` and `Enabled` behave exactly as before.
-fn generation_prefix(reasoning_hint: Option<&str>) -> &'static str {
+/// An empty think block when reasoning is explicitly disabled (`/no_think`); an open
+/// `<think>\n` when the template prefills it; otherwise an empty string.
+fn generation_prefix(reasoning_hint: Option<&str>, think_prefill: bool) -> &'static str {
     if reasoning_hint == Some(NO_THINK_HINT) {
         EMPTY_THINK_BLOCK
+    } else if think_prefill {
+        THINK_PREFILL
     } else {
         ""
     }
+}
+
+/// Removes the cheapest-to-lose content from `msgs` to shrink the prompt.
+///
+/// Order: the oldest earlier turn (a user message plus everything up to the next user
+/// message), never system messages and never the latest user turn; then, inside the
+/// latest turn, the oldest tool result is cut to a stub proportional to `excess`.
+///
+/// # Arguments
+/// * `msgs`   – the conversation, modified in place.
+/// * `excess` – approximate number of tokens that still have to go.
+///
+/// # Returns
+/// The number of messages dropped or truncated, or `None` when nothing can be trimmed.
+pub(crate) fn trim_step(msgs: &mut Vec<ChatMessage>, excess: usize) -> Option<usize> {
+    let last_user = msgs.iter().rposition(|m| m.role == ChatRole::User)?;
+    // Oldest non-system message that belongs to an earlier turn.
+    if let Some(first) = msgs[..last_user].iter().position(|m| m.role != ChatRole::System) {
+        // The turn runs until the next user message (exclusive).
+        let end = msgs[first + 1..last_user]
+            .iter()
+            .position(|m| m.role == ChatRole::User)
+            .map(|p| first + 1 + p)
+            .unwrap_or(last_user);
+        let n = end - first;
+        msgs.drain(first..end);
+        return Some(n);
+    }
+    // Only the current turn is left: shorten its oldest long tool result.
+    const STUB: &str = "\n[... tool output truncated to fit the context ...]";
+    let target = msgs[last_user..]
+        .iter()
+        .position(|m| m.role == ChatRole::Tool && m.content.len() > 256)
+        .map(|p| last_user + p)?;
+    let content = &msgs[target].content;
+    // ~4 bytes per token; cut at least the excess plus some slack, keep >= 128 bytes.
+    let cut = (excess.saturating_mul(4) + 512).min(content.len().saturating_sub(128));
+    let mut keep = content.len() - cut;
+    while !content.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    let mut shortened = content[..keep].to_string();
+    shortened.push_str(STUB);
+    msgs[target].content = shortened;
+    Some(1)
+}
+
+/// Detects whether a chat template opens the reasoning block in the generation prompt.
+///
+/// Qwen3-Thinking-style templates emit `<|im_start|>assistant\n<think>\n` for
+/// `add_generation_prompt`; hybrid Qwen3 templates only emit `<|im_start|>assistant\n`
+/// (and an empty block when thinking is disabled). Jinja sources store the newline either
+/// as an escape (`\\n`) or literally, so both spellings are matched.
+///
+/// # Arguments
+/// * `template` – the `tokenizer.chat_template` string from the GGUF metadata.
+///
+/// # Returns
+/// `true` when the generation prompt ends inside an open `<think>` block.
+pub(crate) fn template_prefills_think(template: &str) -> bool {
+    template.contains("<|im_start|>assistant\\n<think>\\n")
+        || template.contains("<|im_start|>assistant\n<think>\n'")
+        || template.contains("<|im_start|>assistant\n<think>\n\"")
+        || template.contains("<|im_start|>assistant\\n' + '<think>\\n")
 }
 
 /// Effective sampling settings for one generation.
@@ -147,9 +218,27 @@ mod generation_prefix_tests {
     /// Disabling reasoning pre-fills an empty think block; other modes add nothing.
     #[test]
     fn only_disabled_reasoning_prefills_empty_think_block() {
-        assert_eq!(generation_prefix(Some("/no_think")), "<think>\n\n</think>\n\n");
-        assert_eq!(generation_prefix(Some("/think")), "");
-        assert_eq!(generation_prefix(None), "");
+        assert_eq!(generation_prefix(Some("/no_think"), false), "<think>\n\n</think>\n\n");
+        assert_eq!(generation_prefix(Some("/think"), false), "");
+        assert_eq!(generation_prefix(None, false), "");
+    }
+
+    /// A template that opens the think block makes Auto/Enabled prefill it too.
+    #[test]
+    fn prefilling_template_opens_think_block() {
+        assert_eq!(generation_prefix(Some("/no_think"), true), "<think>\n\n</think>\n\n");
+        assert_eq!(generation_prefix(Some("/think"), true), "<think>\n");
+        assert_eq!(generation_prefix(None, true), "<think>\n");
+    }
+
+    /// Thinking-style templates are detected; hybrid ones are not.
+    #[test]
+    fn detects_prefilling_templates() {
+        use super::template_prefills_think;
+        let thinking = r"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n' }}{%- endif %}";
+        let hybrid = r"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}{%- endif %}";
+        assert!(template_prefills_think(thinking));
+        assert!(!template_prefills_think(hybrid));
     }
 }
 #[cfg(feature = "reasoning")]
@@ -508,6 +597,10 @@ pub struct NativeModel {
     /// Statistics of the last completed generation; written while the generation
     /// lock is held, read via [`NativeModel::last_stats`].
     pub(crate) last_stats: std::sync::Mutex<Option<GenerationStats>>,
+
+    /// True when the GGUF chat template opens `<think>` in the generation prompt
+    /// (see [`template_prefills_think`]); the prompt builder then prefills it too.
+    pub(crate) think_prefill: bool,
 }
 
 impl NativeModel {
@@ -543,11 +636,20 @@ impl NativeModel {
         let params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers.try_into().unwrap_or(u32::MAX));
         let inner = LlamaModel::load_from_file(backend, &config.model_path, &params)
             .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+        let think_prefill = inner
+            .meta_val_str("tokenizer.chat_template")
+            .map(|t| template_prefills_think(&t))
+            .unwrap_or(false);
+        log::info!(
+            "Loaded {:?}; chat template prefills <think>: {think_prefill}",
+            config.model_path
+        );
         Ok(NativeModel {
             config,
             inner,
             generation_lock: std::sync::Mutex::new(()),
             last_stats: std::sync::Mutex::new(None),
+            think_prefill,
         })
     }
 
@@ -914,147 +1016,16 @@ impl NativeModel {
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
     ) -> Result<String> {
-        use encoding_rs::UTF_8;
-
-        // Serialize generation: each call below allocates a fresh KV-cache
-        // context sized by `config.context_size`, on top of the model weights
-        // already resident in GPU memory. Running two of these concurrently
-        // would stack two KV caches in VRAM at once, which is a common cause
-        // of intermittent, timing-dependent out-of-memory failures on GPUs
-        // with limited headroom. Recovers from lock poisoning (e.g. a panic
-        // during a previous generation) rather than bricking the model.
-        let _generation_guard = self
-            .generation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // A request cancelled while waiting for the lock must not pay for a prefill.
-        if let Some(stop) = stop
-            && stop.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(ErhLlmError::Cancelled);
-        }
-
-        // Build the prompt using the chat template.
-        let prompt = self.build_prompt_with_hint(
+        self.generate_core(
             messages,
+            None,
             #[cfg(feature = "tools")]
             tools,
             reasoning_hint,
-        )?;
-
-        let ctx_params = self.build_context_params();
-
-        let backend = get_global_backend()?;
-        let mut ctx = self.inner.new_context(backend, ctx_params)
-            .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-
-        let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)
-            .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-
-        // The KV cache is a fixed allocation sized by `context_size` at context
-        // creation time above; it is independent of free GPU/CPU memory. If the
-        // prompt (plus room for generation) doesn't fit, llama.cpp fails deep
-        // inside `decode()` with an opaque "NoKvCacheSlot" error. Check up front
-        // and fail with a message that tells the caller what to do about it.
-        let max_new = self.config.effective_max_new(sampling);
-        let needed = tokens.len() as u64 + max_new as u64;
-        if needed > self.config.context_size as u64 {
-            return Err(ErhLlmError::NativeError(format!(
-                "Prompt requires {} tokens (plus {} reserved for generation) but context_size is only {}. \
-                 Increase `context_size` in the model config or shorten the input.",
-                tokens.len(), max_new, self.config.context_size
-            )));
-        }
-
-        // llama.cpp asserts n_tokens_all <= cparams.n_batch inside a single
-        // decode() call -- it's a hard per-call limit, not just a perf knob.
-        // A prompt longer than n_batch must be fed across multiple decode()
-        // calls, filling the KV cache incrementally. Only the very last token
-        // overall needs logits computed (`is_last`), since sampling only reads
-        // from the final position once the whole prompt is in the cache.
-        let prefill_start = std::time::Instant::now();
-        let n_batch = self.config.n_batch.max(1) as usize;
-        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(n_batch, 1);
-        let total = tokens.len();
-        let mut pos: i32 = 0;
-        for chunk in tokens.chunks(n_batch) {
-            // Long prompts prefill for seconds: honour cancellation between chunks.
-            if let Some(stop) = stop
-                && stop.load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(ErhLlmError::Cancelled);
-            }
-            batch.clear();
-            for (i, token) in chunk.iter().enumerate() {
-                let is_last = pos as usize + i == total - 1;
-                batch.add(*token, pos + i as i32, &[0], is_last)
-                    .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            }
-            ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            pos += chunk.len() as i32;
-        }
-
-        let prefill = prefill_start.elapsed();
-        let decode_start = std::time::Instant::now();
-        let mut generated = String::new();
-        let mut n_cur = tokens.len() as i32;
-        let mut sampler = self.build_sampler(sampling);
-
-        // Think budget: force-closes a looping reasoning block so it cannot
-        // run to `max_new_tokens` while holding the generation lock.
-        #[cfg(feature = "reasoning")]
-        let mut think_budget = crate::native::reasoning::ThinkBudget::new(max_think_tokens);
-
-        loop {
-            if let Some(stop) = stop
-                && stop.load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(ErhLlmError::Cancelled);
-            }
-
-            // `sample` applies the whole chain and records the token for the penalties.
-            let token = sampler.sample(&ctx, batch.n_tokens() - 1);
-
-            if token == self.inner.token_eos() {
-                break;
-            }
-
-            // Convert token to string using token_to_piece with a UTF-8 decoder
-            let mut utf8_decoder = UTF_8.new_decoder();
-            let token_str = self.inner.token_to_piece(token, &mut utf8_decoder, false, None)
-                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            generated.push_str(&token_str);
-
-            batch.clear();
-            batch.add(token, n_cur, &[0], true)
-                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            n_cur += 1;
-
-            // Reasoning budget: once the model has spent `max_think_tokens`
-            // tokens inside `…` blocks, inject `` and continue
-            // with the answer. The closing tag is fed to the context like any
-            // other token and appended to `generated` so `split_thinking` still
-            // separates the parts.
-            #[cfg(feature = "reasoning")]
-            if think_budget.push(&token_str) {
-                self.force_think_close(&mut ctx, &mut batch, &mut n_cur)?;
-                generated.push_str(crate::native::reasoning::THINK_CLOSE);
-            }
-
-            if n_cur >= max_new as i32 + tokens.len() as i32 {
-                break;
-            }
-        }
-
-        *self.last_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(GenerationStats {
-            prompt_tokens: tokens.len() as u32,
-            generated_tokens: (n_cur - tokens.len() as i32).max(0) as u32,
-            prefill,
-            decode: decode_start.elapsed(),
-        });
-        Ok(generated)
+            max_think_tokens,
+            stop,
+            sampling,
+        )
     }
 
     /// Build the llama.cpp context parameters shared by `generate_raw` and
@@ -1207,53 +1178,91 @@ impl NativeModel {
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
     ) -> Result<String> {
+        self.generate_core(
+            messages,
+            Some(on_token),
+            #[cfg(feature = "tools")]
+            tools,
+            reasoning_hint,
+            max_think_tokens,
+            stop,
+            sampling,
+        )
+    }
+
+    /// Shared generation loop of [`Self::generate_raw`] and [`Self::generate_raw_stream`].
+    ///
+    /// # Arguments
+    /// * `messages`         – the conversation to render.
+    /// * `on_token`         – receives every generated piece (streaming) or `None`.
+    /// * `tools`            – tool definitions rendered into the system turn.
+    /// * `reasoning_hint`   – `/think` / `/no_think` selection, if any.
+    /// * `max_think_tokens` – reasoning budget (`0` = unlimited).
+    /// * `stop`             – stop flag polled between prefill chunks and tokens.
+    /// * `sampling`         – per-call sampling overrides.
+    ///
+    /// # Returns
+    /// The raw generated text. When the prompt prefilled `<think>\n`, the returned text
+    /// (and the stream) start with that tag so downstream think splitters see the block.
+    ///
+    /// # Errors
+    /// [`ErhLlmError::ContextExceeded`] when the prompt plus the generation reservation does
+    /// not fit `context_size`, [`ErhLlmError::Cancelled`], or llama.cpp failures.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_core(
+        &self,
+        messages: &[ChatMessage],
+        mut on_token: Option<&mut dyn FnMut(String)>,
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
+        max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
+    ) -> Result<String> {
         use encoding_rs::UTF_8;
 
+        // Serialize generation: each call below allocates a fresh KV-cache
+        // context sized by `config.context_size`, on top of the model weights
+        // already resident in GPU memory. Running two of these concurrently
+        // would stack two KV caches in VRAM at once, which is a common cause
+        // of intermittent, timing-dependent out-of-memory failures on GPUs
+        // with limited headroom. Recovers from lock poisoning (e.g. a panic
+        // during a previous generation) rather than bricking the model.
         let _generation_guard = self
             .generation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
+
         // A request cancelled while waiting for the lock must not pay for a prefill.
-        if let Some(stop) = stop
-            && stop.load(std::sync::atomic::Ordering::Acquire)
-        {
+        if stopped() {
             return Err(ErhLlmError::Cancelled);
         }
 
-        let prompt = self.build_prompt_with_hint(
+        let max_new = self.config.effective_max_new(sampling);
+        // Build the prompt, dropping the oldest turns when it would not fit.
+        let (prompt, tokens) = self.fit_prompt(
             messages,
             #[cfg(feature = "tools")]
             tools,
             reasoning_hint,
+            max_new,
         )?;
+        let prefilled_think = prompt.ends_with(THINK_PREFILL)
+            && generation_prefix(reasoning_hint, self.think_prefill) == THINK_PREFILL;
 
         let ctx_params = self.build_context_params();
-
         let backend = get_global_backend()?;
         let mut ctx = self.inner.new_context(backend, ctx_params)
             .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
 
-        let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)
-            .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-
-        // See the identical check in `generate_raw`: the KV cache is fixed at
-        // `context_size` tokens regardless of free GPU/CPU memory, so an
-        // oversized prompt must fail here with a clear message rather than
-        // deep inside `decode()` as an opaque "NoKvCacheSlot" error.
-        let max_new = self.config.effective_max_new(sampling);
-        let needed = tokens.len() as u64 + max_new as u64;
-        if needed > self.config.context_size as u64 {
-            return Err(ErhLlmError::NativeError(format!(
-                "Prompt requires {} tokens (plus {} reserved for generation) but context_size is only {}. \
-                 Increase `context_size` in the model config or shorten the input.",
-                tokens.len(), max_new, self.config.context_size
-            )));
-        }
-
-        // See the identical rationale in `generate_raw`: llama.cpp requires
-        // n_tokens_all <= cparams.n_batch per decode() call, so long prompts
-        // must be fed in chunks rather than in one call.
+        // llama.cpp asserts n_tokens_all <= cparams.n_batch inside a single
+        // decode() call -- it's a hard per-call limit, not just a perf knob.
+        // A prompt longer than n_batch must be fed across multiple decode()
+        // calls, filling the KV cache incrementally. Only the very last token
+        // overall needs logits computed (`is_last`), since sampling only reads
+        // from the final position once the whole prompt is in the cache.
         let prefill_start = std::time::Instant::now();
         let n_batch = self.config.n_batch.max(1) as usize;
         let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(n_batch, 1);
@@ -1261,9 +1270,7 @@ impl NativeModel {
         let mut pos: i32 = 0;
         for chunk in tokens.chunks(n_batch) {
             // Long prompts prefill for seconds: honour cancellation between chunks.
-            if let Some(stop) = stop
-                && stop.load(std::sync::atomic::Ordering::Acquire)
-            {
+            if stopped() {
                 return Err(ErhLlmError::Cancelled);
             }
             batch.clear();
@@ -1282,30 +1289,51 @@ impl NativeModel {
         let mut n_cur = tokens.len() as i32;
         let mut sampler = self.build_sampler(sampling);
 
-        // See the identical guard in `generate_raw`: force-close a looping
-        // reasoning block instead of burning the whole token budget on it.
+        // Think budget: force-closes a looping reasoning block so it cannot
+        // run to `max_new_tokens` while holding the generation lock.
         #[cfg(feature = "reasoning")]
         let mut think_budget = crate::native::reasoning::ThinkBudget::new(max_think_tokens);
+        #[cfg(not(feature = "reasoning"))]
+        let _ = max_think_tokens;
+
+        // The template opened the reasoning block in the prompt, so the model will only
+        // ever write `…</think>answer`. Surface the opening tag in the output so the
+        // think budget, stream filters and `split_thinking` see a complete block.
+        if prefilled_think {
+            let open = "<think>".to_string();
+            #[cfg(feature = "reasoning")]
+            think_budget.push(&open);
+            generated.push_str(&open);
+            if let Some(cb) = on_token.as_mut() {
+                cb(open);
+            }
+        }
+
+        // One decoder for the whole generation: a multi-byte character split across
+        // tokens stays buffered in the decoder until its last byte arrives.
+        let mut utf8_decoder = UTF_8.new_decoder();
 
         loop {
-            if let Some(stop) = stop
-                && stop.load(std::sync::atomic::Ordering::Acquire)
-            {
+            if stopped() {
                 return Err(ErhLlmError::Cancelled);
             }
 
             // `sample` applies the whole chain and records the token for the penalties.
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
 
-            if token == self.inner.token_eos() {
+            // Any end-of-generation token ends the turn (`<|im_end|>`, `<|endoftext|>`, ...).
+            if self.inner.is_eog_token(token) {
                 break;
             }
 
-            let mut utf8_decoder = UTF_8.new_decoder();
             let token_str = self.inner.token_to_piece(token, &mut utf8_decoder, false, None)
                 .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             generated.push_str(&token_str);
-            on_token(token_str.clone());
+            if !token_str.is_empty()
+                && let Some(cb) = on_token.as_mut()
+            {
+                cb(token_str.clone());
+            }
 
             batch.clear();
             batch.add(token, n_cur, &[0], true)
@@ -1313,15 +1341,20 @@ impl NativeModel {
             ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             n_cur += 1;
 
-            // Reasoning budget (see `generate_raw`). The injected closing tag is
-            // also streamed so a `ThinkStreamFilter` downstream switches to
-            // answer mode exactly when the context does.
+            // Reasoning budget: once the model has spent `max_think_tokens`
+            // tokens inside think blocks, inject `</think>` and continue with the
+            // answer. The closing tag is fed to the context like any other token,
+            // appended to `generated` and streamed, so `split_thinking` and a
+            // downstream `ThinkStreamFilter` switch to answer mode exactly when
+            // the context does.
             #[cfg(feature = "reasoning")]
             if think_budget.push(&token_str) {
                 self.force_think_close(&mut ctx, &mut batch, &mut n_cur)?;
                 let close = crate::native::reasoning::THINK_CLOSE;
                 generated.push_str(close);
-                on_token(close.to_string());
+                if let Some(cb) = on_token.as_mut() {
+                    cb(close.to_string());
+                }
             }
 
             if n_cur >= max_new as i32 + tokens.len() as i32 {
@@ -1338,9 +1371,72 @@ impl NativeModel {
         Ok(generated)
     }
 
+    /// Renders and tokenizes the prompt, dropping the oldest turns until it fits.
+    ///
+    /// The KV cache is a fixed allocation of `context_size` tokens, so the prompt
+    /// plus `max_new` must fit. Kept: every system message, and everything from the
+    /// latest user message on (the current turn incl. its tool rounds). Dropped
+    /// first: the oldest earlier turns, one user-led turn at a time. If the current
+    /// turn alone does not fit, its oldest tool results are truncated before giving up.
+    ///
+    /// # Arguments
+    /// * `messages`       – the conversation to render.
+    /// * `tools`          – tool definitions rendered into the system turn.
+    /// * `reasoning_hint` – reasoning selection for the generation prefix.
+    /// * `max_new`        – tokens reserved for generation.
+    ///
+    /// # Returns
+    /// The prompt string and its tokens.
+    ///
+    /// # Errors
+    /// [`ErhLlmError::ContextExceeded`] when even the trimmed prompt does not fit.
+    fn fit_prompt(
+        &self,
+        messages: &[ChatMessage],
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
+        max_new: u32,
+    ) -> Result<(String, Vec<llama_cpp_2::token::LlamaToken>)> {
+        let budget = (self.config.context_size as u64).saturating_sub(max_new as u64);
+        let mut msgs: Vec<ChatMessage> = messages.to_vec();
+        let mut dropped = 0usize;
+        loop {
+            let prompt = self.build_prompt_with_hint(
+                &msgs,
+                #[cfg(feature = "tools")]
+                tools,
+                reasoning_hint,
+            )?;
+            let tokens = self.inner.str_to_token(&prompt, llama_cpp_2::model::AddBos::Always)
+                .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            if tokens.len() as u64 <= budget {
+                if dropped > 0 {
+                    log::warn!(
+                        "Prompt trimmed to fit context_size {}: dropped/truncated {dropped} message(s)",
+                        self.config.context_size
+                    );
+                }
+                return Ok((prompt, tokens));
+            }
+            let excess = tokens.len() as u64 - budget;
+            match trim_step(&mut msgs, excess as usize) {
+                Some(n) => dropped += n,
+                None => {
+                    return Err(ErhLlmError::ContextExceeded(format!(
+                        "Prompt requires {} tokens (plus {} reserved for generation) but context_size is only {}; \
+                         nothing left to trim. Shorten the input or increase `context_size`.",
+                        tokens.len(), max_new, self.config.context_size
+                    )));
+                }
+            }
+        }
+    }
+
     /// Build the chat-template prompt string.
     ///
     /// Uses the standard `<|im_start|>role\ncontent<|im_end|>` format.
+    /// (Used by tests; generation goes through `fit_prompt`, which trims to the context.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn build_prompt(
         &self,
         messages: &[ChatMessage],
@@ -1466,7 +1562,7 @@ impl NativeModel {
         // of hidden tokens even for a one-line answer). Its chat template disables thinking by
         // opening the assistant turn with an already-closed, empty think block, so do the same
         // when reasoning is explicitly disabled (`ReasoningMode::Disabled` -> "/no_think").
-        prompt.push_str(generation_prefix(reasoning_hint));
+        prompt.push_str(generation_prefix(reasoning_hint, self.think_prefill));
         Ok(prompt)
     }
 }
