@@ -78,12 +78,12 @@ impl History {
     /// based on the variant of [`HistoryConfig`] supplied.  All other
     /// backend fields are set to `None`.
     ///
-    /// # Panics
-    /// Panics if `cfg` is [`HistoryConfig::None`] or
-    /// [`HistoryConfig::Unknown`], as those variants carry no connection
-    /// information.
-    pub(crate) fn new(cfg: HistoryConfig) -> Self {
-        match cfg {
+    /// # Returns
+    /// `None` if `cfg` is [`HistoryConfig::None`] or
+    /// [`HistoryConfig::Unknown`]: those variants name no backend, so there
+    /// is no history to open.
+    pub(crate) fn new(cfg: HistoryConfig) -> Option<Self> {
+        let history = match cfg {
             HistoryConfig::Sqlite(db) => {
                 History {
                     database: db.clone(),
@@ -117,10 +117,9 @@ impl History {
                     mssql: Some(MsSqlHistory::new(config)),
                 }
             }
-            _ => {
-                panic!("Invalid configuration for History: {cfg:?}");
-            }
-        }
+            HistoryConfig::None | HistoryConfig::Unknown => return None,
+        };
+        Some(history)
     }
 }
 

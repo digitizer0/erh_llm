@@ -25,7 +25,9 @@ Fixed in the same round and therefore not listed:
   sqlite, openssl and pkg-config;
 - `send` storing `setup.prompt` instead of the prompt it sent, and
   `classify_query` writing its exchange into the chat history;
-- `UserPrompt::Model` being ignored by `send_raw`.
+- `UserPrompt::Model` being ignored by `send_raw`;
+- `Query::get_history` and `Query::set_chat_feedback` panicking for
+  `HistoryConfig::None` and `HistoryConfig::Unknown`.
 
 ## Emoji stripping (`demoji!`, `ChatMessage::noemoji`)
 
@@ -73,9 +75,6 @@ Fixed in the same round and therefore not listed:
 
 ## `Query`
 
-- **Confirmed** – `Query::get_history` and `Query::set_chat_feedback` panic for
-  `HistoryConfig::None` and `HistoryConfig::Unknown` (`History::new` in
-  `src/history/mod.rs`).
 - **Confirmed** – `UserPrompt::Model` is rejected by the native backend with
   a `ConfigError`: a `ModelConfig` cannot name a GGUF file. The private,
   unused `_summarize_history` asks for the model `mistral` this way and would

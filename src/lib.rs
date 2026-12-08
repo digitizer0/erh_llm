@@ -339,21 +339,30 @@ impl Query {
     ///
     /// This is a convenience static method that does not require an existing [`Query`]
     /// instance.
+    ///
+    /// # Returns
+    /// The stored messages; an empty vector for [`HistoryConfig::None`] and
+    /// [`HistoryConfig::Unknown`], which name no backend.
+    ///
+    /// # Errors
+    /// Returns an error if the history backend cannot be read.
     pub async fn get_history(uuid: &str, history: HistoryConfig) -> Result<Vec<ChatMessage>> {
-        let h = History::new(history);
-        let msgs = h.read(uuid)?;
-        Ok(msgs)
+        match History::new(history) {
+            Some(backend) => backend.read(uuid),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Sets the feedback value (`"U"` for thumbs-up, `"D"` for thumbs-down) on the
     /// `chat_history` row identified by `message_id`.
     ///
     /// # Errors
-    /// Returns an error if the history backend is not configured or if the
-    /// database update fails.
+    /// Returns [`ErhLlmError::NoHistoryBackend`] if `history` names no backend
+    /// ([`HistoryConfig::None`], [`HistoryConfig::Unknown`]), or an error if
+    /// the database update fails.
     pub async fn set_chat_feedback(message_id: i64, feedback: &str, history: HistoryConfig) -> Result<()> {
-        let mut h = History::new(history);
-        h.set_feedback(message_id, feedback)
+        let mut backend = History::new(history).ok_or(ErhLlmError::NoHistoryBackend)?;
+        backend.set_feedback(message_id, feedback)
     }
 }
 
@@ -371,15 +380,15 @@ impl Query {
         match history {
             HistoryConfig::Sqlite(db) => {
                 debug!("Using SQLite history with database: {db}");
-                q.history = Some(History::new(HistoryConfig::Sqlite(db)));
+                q.history = History::new(HistoryConfig::Sqlite(db));
             }
             HistoryConfig::Mysql(config) => {
                 debug!("Using MySQL history with config: {config:?}");
-                q.history = Some(History::new(HistoryConfig::Mysql(config)));
+                q.history = History::new(HistoryConfig::Mysql(config));
             }
             HistoryConfig::MsSql(config) => {
                 debug!("Using MSSQL history with config: {config:?}");
-                q.history = Some(History::new(HistoryConfig::MsSql(config)));
+                q.history = History::new(HistoryConfig::MsSql(config));
             }
             _ => {
                 q.history = None;
@@ -1421,6 +1430,22 @@ mod tests {
             matches!(&rejected, Err(ErhLlmError::ConfigError(m)) if m.contains("other")),
             "got {rejected:?}"
         );
+    }
+
+    /// A history configuration that names no backend is not a panic: there
+    /// is nothing to read, and feedback has nowhere to go.
+    #[tokio::test]
+    async fn history_helpers_accept_a_configuration_without_backend() {
+        for config in [HistoryConfig::None, HistoryConfig::Unknown] {
+            let read = Query::get_history("c1", config.clone()).await;
+            assert!(read.expect("read").is_empty());
+
+            let feedback = Query::set_chat_feedback(1, "U", config).await;
+            assert!(
+                matches!(feedback, Err(ErhLlmError::NoHistoryBackend)),
+                "got {feedback:?}"
+            );
+        }
     }
 
     /// `send` stores the prompt it sent, and classification stores nothing.

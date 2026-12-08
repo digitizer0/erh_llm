@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn feedback_reaches_the_stored_row() {
         let (_dir, path) = temp_db();
-        let mut history = History::new(HistoryConfig::Sqlite(path.clone()));
+        let mut history = History::new(HistoryConfig::Sqlite(path.clone())).expect("backend");
 
         let (mut liked, mut other) = (message("one"), message("two"));
         history.store(&mut liked).expect("store");
