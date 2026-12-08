@@ -99,34 +99,13 @@ not run tools. When tools are registered and the model is allowed to use them
 delivers the result as a single chunk, so a stream never silently ignores a
 tool. Native streams and runs tools together.
 
-## Layer 3: the `queue` module (operation-based callers)
-
-For callers that submit self-contained operations instead of calling `Query`
-(`QueueableOperation`, `QueueManager`). It is independent of the gates and is
-not used by `Query`.
-
-- `QueueManager` builds **one `RateLimitedQueue` per non-native supplier**
-  (`ollama`, `mistral`, `anthropic`) and one `NativeQueue`; `QueryRouter`
-  sends each operation to its supplier's queue (embeddings and priority-0
-  operations bypass queues).
-- `RateLimitedQueue`: token bucket + concurrency cap (`max_concurrent`),
-  priority then arrival order, hard `capacity` (`QueueFull`), per-operation
-  timeout, accurate `QueueStats`, and `shutdown()` that answers every waiting
-  request with `Cancelled`.
-- `NativeQueue`: a thin wrapper over the same queue with no rate limit and one
-  slot - the local model's constraint.
-- Configure with `ProviderQueueConfig`: `native`, `ollama`, `external_api`
-  (cloud default) and per-supplier overrides in `providers`
-  (`"ollama" | "mistral" | "anthropic"`; `enabled: false` bypasses that
-  supplier's queue only).
-
 ## Errors
 
 | Error | Meaning | Typical HTTP mapping |
 |---|---|---|
 | `QueueFull` | The supplier's waiting room is full | 503 |
-| `TimeoutError` | Waited longer than `max_wait` (or an operation timed out) | 504 |
-| `Cancelled` | Caller or shutdown cancelled the request | 410 |
+| `TimeoutError` | Waited longer than `max_wait` | 504 |
+| `Cancelled` | The caller cancelled the request | 410 |
 | `MistralError` / `AnthropicError` / `OllamaError` / `NativeError` | The supplier itself failed | 502 |
 
 ## Known limitations
@@ -141,9 +120,7 @@ not used by `Query`.
 
 ## Tests
 
-- Unit: `gate::tests` (20), `rate::bucket_tests`, `retry::tests`,
-  `queue::tests` (per-supplier isolation, rate limit, priority, shutdown,
-  capacity, stats).
+- Unit: `gate::tests` (20), `rate::bucket_tests`, `retry::tests`.
 - Live, no mocks: `tests/providers` (contract per supplier) and
   `tests/interference` (one supplier cannot affect another, including
   `saturating_one_providers_gate_affects_only_that_provider`). Run with

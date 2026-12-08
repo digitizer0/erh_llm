@@ -48,7 +48,6 @@ Full description: [`features/Operation Queueing System.md`](features/Operation%2
 
 * **Every `Query` call goes through its own supplier's gate** (`erh_llm::gate`): bounded waiting room (`QueueFull`), wait timeout (`TimeoutError`), interactive-before-batch priority, a concurrency cap and an optional token-bucket rate limit. Gates share nothing. Defaults: Native one turn at a time; Ollama 2; Mistral and Anthropic 8; no rate limit anywhere (set `requests_per_minute` with `install_provider_gate` to match your plan).
 * **Mistral and Anthropic retry throttling inside the provider** (`RetryPolicy`): 429/503/529, 3 retries, 1 s doubling to 30 s with jitter, honouring `Retry-After`. Auth errors are never retried. `with_retry(RetryPolicy::none())` disables it.
-* **`QueueManager` (operation-based callers) builds one `RateLimitedQueue` per non-native supplier** (`ollama`, `mistral`, `anthropic`) and one `NativeQueue` (a thin wrapper: one request at a time, no rate limit). Override one supplier with `ProviderQueueConfig::providers`. This module is independent of the gates.
 * `ERH_TEST_BURST=<n>` (e.g. `15`) enables `cloud_burst_is_absorbed_and_isolated`, which fires `n` concurrent requests at each cloud provider (real API calls) and checks they all succeed while Ollama is unaffected.
 
 ### No-interference tests (`tests/interference/`)

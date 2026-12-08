@@ -17,7 +17,6 @@ reqwest = { version = "0.13", features = ["json", "stream"] }
 
 #SQLite
 rusqlite = { version = "0.40", optional = true }
-uuid = { version = "1.26", features = ["v4"] }
 r2d2 = { version = "0.8", optional = true }
 r2d2_sqlite = { version = "0.35", optional = true }
 

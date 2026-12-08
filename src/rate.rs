@@ -8,7 +8,6 @@
 use std::time::Duration;
 
 use tokio::time::Instant as TokioInstant;
-use tokio_util::sync::CancellationToken;
 
 /// Mutable state of a [`TokenBucket`].
 #[derive(Debug)]
@@ -80,20 +79,6 @@ impl TokenBucket {
             Duration::from_secs_f64((1.0 - s.tokens) / self.refill_per_sec)
         }
     }
-
-    /// Waits for and takes a token. Returns `false` if `cancel` fired first.
-    pub(crate) async fn acquire(&self, cancel: &CancellationToken) -> bool {
-        loop {
-            let wait = self.try_take();
-            if wait.is_zero() {
-                return true;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = cancel.cancelled() => return false,
-            }
-        }
-    }
 }
 
 
@@ -151,19 +136,5 @@ mod bucket_tests {
         let one = TokenBucket::new(60, 0);
         assert_eq!(one.try_take(), Duration::ZERO);
         assert!(!one.try_take().is_zero());
-    }
-
-    #[tokio::test(start_paused = true)]
-    pub(crate) async fn acquire_waits_and_can_be_cancelled() {
-        let bucket = TokenBucket::new(60, 1);
-        let cancel = CancellationToken::new();
-        assert!(bucket.acquire(&cancel).await);
-
-        let started = TokioInstant::now();
-        assert!(bucket.acquire(&cancel).await);
-        assert_eq!(started.elapsed(), Duration::from_secs(1));
-
-        cancel.cancel();
-        assert!(!bucket.acquire(&cancel).await, "cancelled while empty");
     }
 }

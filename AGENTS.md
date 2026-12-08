@@ -25,7 +25,7 @@
 5. **Admission, Rate Limiting and Queues**:
    - One admission gate per supplier (`erh_llm::gate`): bounded waiting room, priority, concurrency cap and optional token-bucket rate limit. Suppliers never share a limiter; only Native is limited to one turn at a time.
    - Cloud suppliers retry throttled responses themselves (`RetryPolicy`).
-   - `queue` module (`QueueManager`, `RateLimitedQueue`, `NativeQueue`) for operation-based callers. See `features/Operation Queueing System.md`.
+   - See `features/Operation Queueing System.md`.
 
 6. **Infrastructure**:
    - Reproducible development environments using Nix flake and direnv.
@@ -72,7 +72,6 @@
   - Per-supplier gates used by every `Query` call (`erh_llm::gate`), with defaults per supplier and `install_provider_gate` for custom limits.
   - Token-bucket rate limiting and concurrency caps; interactive-before-batch priority; bounded waiting rooms (`QueueFull`) and wait timeouts.
   - Retry with backoff for Mistral and Anthropic (`erh_llm::retry`).
-  - `queue` module: one `RateLimitedQueue` per non-native supplier plus `NativeQueue`, routed by `QueryRouter`.
 
 - **Ongoing Work**:
   - Routing more callers through the gates (embeddings are not admitted yet).

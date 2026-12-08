@@ -29,6 +29,11 @@ Fixed in the same round and therefore not listed:
 - `Query::get_history` and `Query::set_chat_feedback` panicking for
   `HistoryConfig::None` and `HistoryConfig::Unknown`.
 
+Removed in the same round: the `queue` module (`QueueManager`, `QueryRouter`,
+`RateLimitedQueue`, `NativeQueue`, `LlmQueryOperation`). Nothing used it;
+`Query` and `ubassistant` go through the gates in `src/gate.rs`. Its open
+items went with it.
+
 ## Emoji stripping (`demoji!`, `ChatMessage::noemoji`)
 
 - The stripping exists so that the database query succeeds (stated by Rikard
@@ -94,26 +99,6 @@ Fixed in the same round and therefore not listed:
   password, and every call starts a new thread, runtime and TCP connection.
 - **Confirmed** – The SQLite backend had no tests before this round; the MySQL
   and MSSQL backends have none that talk to a server.
-
-## Queue module
-
-- **Confirmed** – `QueueManager` has no queue for OpenAI
-  (`EXTERNAL_API_PROVIDERS` in `src/queue/queue_manager.rs` is
-  `["ollama", "mistral", "anthropic"]`), so OpenAI operations run directly
-  with no queue or limits.
-- **Confirmed** – The native path blocks the runtime:
-  `LlmQueryOperation::execute` calls the synchronous `model.chat` inside an
-  async task (`src/queue/operation.rs:79`), so the timeout cannot fire during
-  generation and the gate and cancel flag are bypassed.
-- **Confirmed** – The API queue timeout is hard-coded to 30 s
-  (`src/queue/queue_manager.rs:56`) and `metadata.timeout` is never read.
-- **Confirmed** – `EmbeddingOperation::execute` and
-  `ToolCallOperation::execute` are stubs that return a formatted string.
-- **Confirmed** – `enqueue` after `shutdown()` or before start hangs; a panic
-  in an operation gives a generic error and leaks `in_flight`; the statistics
-  have a race.
-- **Reported** – Abandoned queued requests are still executed
-  (`src/queue/rate_limited_queue.rs:228-237`, `:269`).
 
 ## Native model, cache and embeddings
 

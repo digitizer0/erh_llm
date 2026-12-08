@@ -43,8 +43,6 @@ pub mod native;
 #[cfg(feature="embedding")]
 pub mod embedding;
 
-pub mod queue;
-
 pub use composer::{ComposedPrompt, PromptComposer};
 pub use errors::{ErhLlmError, Result};
 pub use retry::RetryPolicy;
@@ -63,7 +61,6 @@ pub use provider::NativeConfig;
 #[cfg(feature = "native")]
 pub use native::model::LlamaCppConfig as MyLlamaCppConfig;
 
-pub use queue::*;
 pub use ollama::{OllamaProvider};
 pub use ollama::ModelOptions;
 #[cfg(feature="anthropic")]
