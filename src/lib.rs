@@ -586,16 +586,19 @@ impl Query {
     /// assembled prompt directly.
     ///
     /// # Errors
-    /// Returns an error if the LLM request fails or if history storage fails.
+    /// Returns an error if the LLM request fails. A history storage failure
+    /// is logged and the answer is still returned; `last_message_id` is then
+    /// `None`.
     pub async fn send(&mut self, prompt: String) -> Result<String> {
         let resp = self.send_raw(UserPrompt::Default(prompt)).await?;
         let mut msg = ChatMessage { id: None, user: self.setup.user.clone(), user_message: self.setup.prompt.clone(), bot_response: resp.clone(), timestamp: 0, chatuuid: self.setup.chatuuid.clone() };
         debug!("Storing message in history: {msg:?}");
+        // The answer is already generated: a history failure must not discard it.
         if let Some(history) = &mut self.history
-            && let Err(e) = history.store(&mut msg) {
-                warn!("Error storing message in history: {e}");
-                return Err(e);
-            }
+            && let Err(e) = history.store(&mut msg)
+        {
+            warn!("Error storing message in history: {e}");
+        }
         self.last_message_id = msg.id;
         Ok(resp)
     }
@@ -610,7 +613,9 @@ impl Query {
     /// history.
     ///
     /// # Errors
-    /// Returns an error if the LLM request or history storage fails.
+    /// Returns an error if the LLM request fails. A history storage failure
+    /// is logged and the answer is still returned; `last_message_id` is then
+    /// `None`.
     pub async fn send_with_system(&mut self, system: String, user_query: String) -> Result<String> {
         let resp = self.send_raw_with_system(system, user_query).await?;
         let mut msg = ChatMessage {
@@ -622,11 +627,12 @@ impl Query {
             chatuuid: self.setup.chatuuid.clone(),
         };
         debug!("Storing message in history: {msg:?}");
+        // The answer is already generated: a history failure must not discard it.
         if let Some(history) = &mut self.history
-            && let Err(e) = history.store(&mut msg) {
-                warn!("Error storing message in history: {e}");
-                return Err(e);
-            }
+            && let Err(e) = history.store(&mut msg)
+        {
+            warn!("Error storing message in history: {e}");
+        }
         self.last_message_id = msg.id;
         Ok(resp)
     }
@@ -1294,6 +1300,42 @@ mod tests {
             !q.cancel_flag().load(Ordering::Acquire),
             "the cancel request must not outlive the call it was consumed by"
         );
+    }
+
+    /// A failed history write is logged; the generated answer is still returned.
+    #[tokio::test]
+    async fn answer_survives_a_failed_history_write() {
+        let mut server = mockito::Server::new_async().await;
+        let _chat = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":{"role":"assistant","content":"pong"},"done":true}"#)
+            .create_async()
+            .await;
+        let address = server.host_with_port();
+        let (host, port) = address.rsplit_once(':').expect("host:port");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("history.sqlite");
+
+        // `setup.prompt` stays empty: every history backend rejects the turn
+        // as invalid, and without `sqlite_hist` there is no backend at all.
+        let mut q = Query::new(
+            LLM::Ollama(
+                format!("http://{host}"),
+                port.parse().expect("port"),
+                ModelConfig::new("m"),
+            ),
+            HistoryConfig::Sqlite(database.to_string_lossy().into_owned()),
+        );
+
+        let answer = q.send("ping".into()).await;
+        assert_eq!(answer.expect("the answer must be returned"), "pong");
+        assert_eq!(q.last_message_id, None);
+
+        let answer = q.send_with_system("be brief".into(), "ping".into()).await;
+        assert_eq!(answer.expect("the answer must be returned"), "pong");
+        assert_eq!(q.last_message_id, None);
     }
 
     /// Text up to U+FFFF that is not emoji survives `noemoji`.

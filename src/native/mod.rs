@@ -15,7 +15,7 @@
 //!     chat::ChatSession,
 //! };
 //!
-//! # fn main() -> anyhow::Result<()> {
+//! # fn main() -> erh_llm::Result<()> {
 //! let config = LlamaCppConfig::new("/path/to/model.Q4_K_M.gguf");
 //! let model = NativeModel::load(config)?;
 //!

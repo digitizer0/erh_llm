@@ -34,6 +34,11 @@
             vulkan-validation-layers
             shaderc
             cmake
+            # Needed by the history features: sqlite_hist links libsqlite3,
+            # mssql_hist builds openssl-sys; both are found through pkg-config.
+            pkg-config
+            sqlite
+            openssl
             rust
           ];
 

@@ -42,10 +42,10 @@ fn benchmark_llama_cpp_embedding_provider_small(c: &mut Criterion) {
     }
 
     let config = LlamaCppConfig {
-        model_path: PathBuf::from(model_path),
         n_threads: 4,
         n_ctx: 512,
         embedding: true,
+        ..LlamaCppConfig::new(PathBuf::from(model_path))
     };
 
     let provider = Arc::new(
@@ -83,10 +83,10 @@ fn benchmark_llama_cpp_embedding_provider_large(c: &mut Criterion) {
     }
 
     let config = LlamaCppConfig {
-        model_path: PathBuf::from(model_path),
         n_threads: 8,
         n_ctx: 2048,
         embedding: true,
+        ..LlamaCppConfig::new(PathBuf::from(model_path))
     };
 
     let provider = Arc::new(
@@ -115,10 +115,10 @@ fn benchmark_llama_cpp_embedding_provider_quantization(c: &mut Criterion) {
     let model_path_q4 = "ggml-model-q4_0.gguf";
     if model_file_exists(model_path_q4) {
         let config = LlamaCppConfig {
-            model_path: PathBuf::from(model_path_q4),
             n_threads: 4,
             n_ctx: 512,
             embedding: true,
+            ..LlamaCppConfig::new(PathBuf::from(model_path_q4))
         };
 
         let provider = Arc::new(
@@ -142,10 +142,10 @@ fn benchmark_llama_cpp_embedding_provider_quantization(c: &mut Criterion) {
     let model_path_q5 = "ggml-model-q5_1.gguf";
     if model_file_exists(model_path_q5) {
         let config = LlamaCppConfig {
-            model_path: PathBuf::from(model_path_q5),
             n_threads: 4,
             n_ctx: 512,
             embedding: true,
+            ..LlamaCppConfig::new(PathBuf::from(model_path_q5))
         };
 
         let provider = Arc::new(
@@ -169,10 +169,10 @@ fn benchmark_llama_cpp_embedding_provider_quantization(c: &mut Criterion) {
     let model_path_q8 = "ggml-model-q8_0.gguf";
     if model_file_exists(model_path_q8) {
         let config = LlamaCppConfig {
-            model_path: PathBuf::from(model_path_q8),
             n_threads: 4,
             n_ctx: 512,
             embedding: true,
+            ..LlamaCppConfig::new(PathBuf::from(model_path_q8))
         };
 
         let provider = Arc::new(
@@ -211,10 +211,10 @@ fn benchmark_llama_cpp_embedding_provider_context_window(c: &mut Criterion) {
 
     // Test with small context window
     let config_small_ctx = LlamaCppConfig {
-        model_path: PathBuf::from(model_path),
         n_threads: 4,
         n_ctx: 256,
         embedding: true,
+        ..LlamaCppConfig::new(PathBuf::from(model_path))
     };
 
     let provider_small_ctx = Arc::new(
@@ -235,10 +235,10 @@ fn benchmark_llama_cpp_embedding_provider_context_window(c: &mut Criterion) {
 
     // Test with medium context window
     let config_medium_ctx = LlamaCppConfig {
-        model_path: PathBuf::from(model_path),
         n_threads: 4,
         n_ctx: 1024,
         embedding: true,
+        ..LlamaCppConfig::new(PathBuf::from(model_path))
     };
 
     let provider_medium_ctx = Arc::new(
@@ -259,10 +259,10 @@ fn benchmark_llama_cpp_embedding_provider_context_window(c: &mut Criterion) {
 
     // Test with large context window
     let config_large_ctx = LlamaCppConfig {
-        model_path: PathBuf::from(model_path),
         n_threads: 8,
         n_ctx: 2048,
         embedding: true,
+        ..LlamaCppConfig::new(PathBuf::from(model_path))
     };
 
     let provider_large_ctx = Arc::new(

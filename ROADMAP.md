@@ -13,10 +13,16 @@ Each item carries one of these labels:
   checked again and not run.
 - **Open question** – needs a decision before anything can be done.
 
-Fixed in the same round and therefore not listed: the sticky `Query` cancel
-flag, feedback for the SQLite and MySQL history backends, `noemoji`
-stripping non-emoji text up to U+FFFF, and the library not building without
-the `native` feature.
+Fixed in the same round and therefore not listed:
+
+- the sticky `Query` cancel flag;
+- feedback for the SQLite and MySQL history backends;
+- `noemoji` stripping non-emoji text up to U+FFFF;
+- the library not building without the `native` feature;
+- `send` and `send_with_system` discarding the answer when history could not
+  be stored (the failure is now logged, as in `stream_execute`);
+- the doctest in `src/native/mod.rs`, `cargo bench`, and the dev shell missing
+  sqlite, openssl and pkg-config.
 
 ## Emoji stripping (`demoji!`, `ChatMessage::noemoji`)
 
@@ -59,24 +65,11 @@ the `native` feature.
   `Query::with_model_cache`, `Query::cancel` and `Query::cancel_flag` without
   feature gates. Ollama and the cloud providers can therefore not be
   live-tested without compiling llama.cpp.
-- **Confirmed** – `cargo bench`: `benches/llama_cpp_benchmark.rs` is missing
-  four fields in its `LlamaCppConfig` initialiser (`normalize`, `pooling`,
-  `queue_depth` and one more).
-- **Confirmed** – The doctest in `src/native/mod.rs` (line 12) uses `anyhow`,
-  which is not a dependency, so `cargo test --doc` fails.
-- **Confirmed** – The dev shell in `flake.nix` lacks sqlite, openssl and
-  pkg-config: `sqlite_hist` does not link (`-lsqlite3`) and `mssql_hist` does
-  not build (`openssl-sys`).
 - **Confirmed** – The library builds without `tools`, but the test code does
   not.
 
 ## `Query`
 
-- **Confirmed** – A generated answer is thrown away when history cannot be
-  stored: `send` and `send_with_system` return the store error after a
-  successful LLM call, while `stream_execute` only logs a warning. Shown with
-  `HistoryConfig::Sqlite` and the `sqlite_hist` feature off:
-  `Err(NoHistoryBackend)` after a completed generation.
 - **Confirmed** – `send` stores `setup.prompt` instead of the prompt it sent.
   `classify_query` therefore writes the classification reply into the chat
   history as a normal turn, and `send` with an empty `setup.prompt` and a
