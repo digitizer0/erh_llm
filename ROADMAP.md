@@ -54,10 +54,11 @@ the `native` feature.
 ## Does not build
 
 - **Confirmed** – The live harness (`tests/providers`, `tests/interference`)
-  does not compile without the `native` feature: it uses `LLM::Native`,
-  `MyLlamaCppConfig`, `Query::with_model_cache`, `Query::cancel` and
-  `Query::cancel_flag` without feature gates (8 errors per test binary). The
-  library and its unit tests do build without `native` since this round.
+  is skipped in a build without the `native` feature (`required-features` in
+  `Cargo.toml`), because it uses `LLM::Native`, `MyLlamaCppConfig`,
+  `Query::with_model_cache`, `Query::cancel` and `Query::cancel_flag` without
+  feature gates. Ollama and the cloud providers can therefore not be
+  live-tested without compiling llama.cpp.
 - **Confirmed** – `cargo bench`: `benches/llama_cpp_benchmark.rs` is missing
   four fields in its `LlamaCppConfig` initialiser (`normalize`, `pooling`,
   `queue_depth` and one more).

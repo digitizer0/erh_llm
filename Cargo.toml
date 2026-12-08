@@ -53,12 +53,12 @@ required-features = ["native", "embedding"]
 [[test]]
 name = "providers"
 path = "tests/providers/main.rs"
-required-features = ["anthropic", "mistral"]
+required-features = ["anthropic", "mistral", "native"]
 
 [[test]]
 name = "interference"
 path = "tests/interference/main.rs"
-required-features = ["anthropic", "mistral"]
+required-features = ["anthropic", "mistral", "native"]
 
 [features]
 default = ["tools","intel-arc"]

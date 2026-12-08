@@ -40,7 +40,7 @@ ERH_TEST_ANTHROPIC_MODEL=claude-haiku-4-5       # optional
 * `ERH_TEST_OFFLINE=1` skips the two tests that need internet but no key (bad-key 401 checks).
 * Tests are named `query_suite::<scenario>::<backend>`, `provider_suite::<backend>::<scenario>`, so `cargo test --test providers anthropic` runs one backend.
 * Assertions are deliberately lenient (answer *contains* a word, temperature 0) because real models are non-deterministic; a failure that reproduces is a real regression.
-* The harness needs the opt-in `anthropic` and `mistral` features. `scripts/test-providers.sh` passes it and runs both binaries; a bare `cargo test` skips them (`required-features`). Without a feature, the matching `LLM::Anthropic` / `LLM::MistralAI` returns a `ConfigError` saying so.
+* The harness needs the opt-in `anthropic` and `mistral` features, and `native` (on by default through `intel-arc`). `scripts/test-providers.sh` passes the opt-in ones and runs both binaries; a bare `cargo test`, or a build without `native`, skips them (`required-features`). Without a feature, the matching `LLM::Anthropic` / `LLM::MistralAI` returns a `ConfigError` saying so.
 
 ### Rate limits, retries and queues
 
