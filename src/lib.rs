@@ -154,8 +154,10 @@ impl ChatMessage {
         }
     }
 
-    /// Returns a copy of this message with all emoji characters stripped from
-    /// both `user_message` and `bot_response`.
+    /// Returns a copy of this message with emoji, and every other character
+    /// above U+FFFF, stripped from both `user_message` and `bot_response`
+    /// (see [`demoji!`]), so the text can be stored in a database limited to
+    /// three-byte UTF-8.
     pub fn noemoji(&self) -> Self {
         let mut msg = self.clone();
         msg.user_message = demoji!(self.user_message);
@@ -1178,20 +1180,22 @@ impl Query {
 
 
 
-/// Strips emoji characters from a string expression and returns a `String`.
+/// Strips emoji, and every other character above U+FFFF, from a string
+/// expression and returns a `String`.
 ///
-/// Uses a regex that covers the most common Unicode emoji ranges: emoticons,
-/// symbols & pictographs, transport & map symbols, and regional indicator flags.
-/// In the dingbat and symbol ranges only the characters Unicode classifies as
-/// emoji are removed (plus the variation selectors that follow them), so other
-/// text in those ranges — CJK, kana, Hangul, mathematical letters, `✓` — is kept.
+/// The result holds no character that needs more than three bytes in UTF-8,
+/// which is what a database column limited to three-byte UTF-8 (MySQL
+/// `utf8mb3`) can store: such a column rejects an `INSERT` that contains a
+/// character above U+FFFF, emoji or not. Up to U+FFFF only the characters
+/// Unicode classifies as emoji are removed (plus the variation selectors that
+/// follow them), so other text there — CJK, kana, Hangul, `✓` — is kept.
 ///
 /// # Example
 /// ```
 /// use erh_llm::demoji;
 /// let clean = demoji!("Hello 🌍!");
 /// assert_eq!(clean, "Hello !");
-/// assert_eq!(demoji!("日本語 ✓ ⭐"), "日本語 ✓ ");
+/// assert_eq!(demoji!("日本語 ✓ ⭐ 🤔 𝑥"), "日本語 ✓   ");
 /// ```
 #[macro_export]
 macro_rules! demoji {
@@ -1199,14 +1203,12 @@ macro_rules! demoji {
         use regex::Regex;
         let regex = Regex::new(concat!(
             "[",
-            "\u{01F600}-\u{01F64F}", // emoticons
-            "\u{01F300}-\u{01F5FF}", // symbols & pictographs
-            "\u{01F680}-\u{01F6FF}", // transport & map symbols
-            "\u{01F1E0}-\u{01F1FF}", // flags (iOS)
-            // These two ranges also span ordinary text (U+24C2–U+1F251 holds
-            // CJK, kana, Hangul and more), so only their emoji are matched.
-            "[[\u{002702}-\u{0027B0}\u{0024C2}-\u{01F251}]",
-            "&&[\\p{Emoji}\u{FE0E}\u{FE0F}]]",
+            // Everything that needs four bytes in UTF-8. This holds most
+            // emoji, and a three-byte database column rejects all of it.
+            "\u{010000}-\u{10FFFF}",
+            // Below that only the emoji: U+24C2–U+FFFF also holds ordinary
+            // text (CJK, kana, Hangul and more).
+            "[[\u{0024C2}-\u{00FFFF}]&&[\\p{Emoji}\u{FE0E}\u{FE0F}]]",
             "]+",
         )).unwrap();
         regex.replace_all(&$string, "").to_string()
@@ -1292,23 +1294,44 @@ mod tests {
         );
     }
 
-    /// Text that merely shares a code-point range with emoji survives `noemoji`.
+    /// Text up to U+FFFF that is not emoji survives `noemoji`.
     #[test]
     fn noemoji_keeps_non_emoji_text() {
         let msg = ChatMessage {
             user_message: "Hej 中文 ✓ → € 😀 日本語 slut".into(),
-            bot_response: "한국어 かな カナ 𝑥 ∑ ─ ■ ﬁ".into(),
+            bot_response: "한국어 かな カナ ∑ ─ ■ ﬁ".into(),
             ..Default::default()
         }
         .noemoji();
         assert_eq!(msg.user_message, "Hej 中文 ✓ → €  日本語 slut");
-        assert_eq!(msg.bot_response, "한국어 かな カナ 𝑥 ∑ ─ ■ ﬁ");
+        assert_eq!(msg.bot_response, "한국어 かな カナ ∑ ─ ■ ﬁ");
     }
 
-    /// Emoji in the dingbat and symbol ranges are still removed, together with
-    /// the variation selector that follows them.
+    /// Nothing above U+FFFF survives `noemoji`, emoji or not, so the result
+    /// fits a database column limited to three-byte UTF-8.
     #[test]
-    fn noemoji_still_removes_emoji_in_the_shared_ranges() {
+    fn noemoji_leaves_nothing_above_three_utf8_bytes() {
+        let msg = ChatMessage {
+            user_message: "a🤔b🥰c🧠d🪄e𝑥f𝄞g𠀀h\u{10FFFF}i".into(),
+            bot_response: "å中✓😀p🤣q🫠r👍🏽s🇸🇪t𝛼u".into(),
+            ..Default::default()
+        }
+        .noemoji();
+        assert_eq!(msg.user_message, "abcdefghi");
+        assert_eq!(msg.bot_response, "å中✓pqrstu");
+        let widest = msg
+            .user_message
+            .chars()
+            .chain(msg.bot_response.chars())
+            .map(char::len_utf8)
+            .max();
+        assert_eq!(widest, Some(3));
+    }
+
+    /// Emoji up to U+FFFF are removed too, together with the variation
+    /// selector that follows them.
+    #[test]
+    fn noemoji_removes_emoji_below_the_three_byte_limit() {
         let msg = ChatMessage {
             user_message: "a☀b⭐c✂d❤\u{FE0F}e🀄f🅰g✅h".into(),
             bot_response: "x😀y🌍z🚀w🇸🇪v".into(),
