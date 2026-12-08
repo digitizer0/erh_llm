@@ -517,15 +517,18 @@ pub enum Provider {
     Mistral,
     /// The Anthropic cloud API.
     Anthropic,
+    /// An OpenAI-compatible server (llama-server, vLLM, the OpenAI API, ...).
+    OpenAi,
 }
 
 impl Provider {
     /// Every provider, in a stable order.
-    pub const ALL: [Provider; 4] = [
+    pub const ALL: [Provider; 5] = [
         Provider::Native,
         Provider::Ollama,
         Provider::Mistral,
         Provider::Anthropic,
+        Provider::OpenAi,
     ];
 
     /// Lower-case provider name (`"native"`, `"ollama"`, ...).
@@ -535,6 +538,7 @@ impl Provider {
             Provider::Ollama => "ollama",
             Provider::Mistral => "mistral",
             Provider::Anthropic => "anthropic",
+            Provider::OpenAi => "openai",
         }
     }
 
@@ -551,7 +555,7 @@ impl Provider {
                 max_concurrent: 2,
                 ..GenerationGateConfig::default()
             },
-            Provider::Mistral | Provider::Anthropic => GenerationGateConfig {
+            Provider::Mistral | Provider::Anthropic | Provider::OpenAi => GenerationGateConfig {
                 capacity: 64,
                 max_wait: Duration::from_secs(120),
                 max_concurrent: 8,
@@ -566,11 +570,13 @@ impl Provider {
         static OLLAMA: OnceLock<Arc<GenerationGate>> = OnceLock::new();
         static MISTRAL: OnceLock<Arc<GenerationGate>> = OnceLock::new();
         static ANTHROPIC: OnceLock<Arc<GenerationGate>> = OnceLock::new();
+        static OPENAI: OnceLock<Arc<GenerationGate>> = OnceLock::new();
         match self {
             Provider::Native => &NATIVE,
             Provider::Ollama => &OLLAMA,
             Provider::Mistral => &MISTRAL,
             Provider::Anthropic => &ANTHROPIC,
+            Provider::OpenAi => &OPENAI,
         }
     }
 }
@@ -1043,6 +1049,7 @@ mod tests {
         assert_eq!(cfg(Provider::Ollama).max_concurrent, 2);
         assert_eq!(cfg(Provider::Mistral).max_concurrent, 8);
         assert_eq!(cfg(Provider::Anthropic).max_concurrent, 8);
+        assert_eq!(cfg(Provider::OpenAi).max_concurrent, 8);
         for p in Provider::ALL {
             assert_eq!(cfg(p).requests_per_minute, 0, "{} must not be rate limited by default", p.name());
         }

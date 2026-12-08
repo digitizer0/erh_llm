@@ -68,6 +68,7 @@ mssql_hist = ["dep:tiberius"]
 tools = ["dep:schemars"]
 anthropic = []
 mistral = []
+openai = []
 reasoning = []
 embedding = []
 native = [

@@ -170,6 +170,27 @@ impl MistralConfig {
     }
 }
 
+/// Configuration for creating an OpenAI-compatible provider instance
+/// (llama.cpp `llama-server`, vLLM, LM Studio, the OpenAI API, ...).
+#[derive(Debug, Clone)]
+pub struct OpenAiConfig {
+    /// API root including the version segment, e.g. `http://host:8080/v1`.
+    pub base_url: String,
+    /// Bearer token; `None` for servers that need no authentication.
+    pub api_key: Option<String>,
+}
+
+impl OpenAiConfig {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self { base_url: base_url.into(), api_key: None }
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+}
+
 /// Configuration for creating a native llama-cpp provider instance (e.g. Intel Arc via Vulkan).
 ///
 /// Wraps [`crate::native::model::LlamaCppConfig`] – use [`NativeConfig::new`] with a path to a

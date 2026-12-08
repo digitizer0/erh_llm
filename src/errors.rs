@@ -15,6 +15,10 @@ pub enum ErhLlmError {
     #[error("MistralError error: {0}")]
     MistralError(String),
 
+    /// An error returned by an OpenAI-compatible server.
+    #[error("OpenAI error: {0}")]
+    OpenAiError(String),
+
     // ── History / database errors ──────────────────────────────────────────
     /// A SQLite database error.
     #[cfg(feature = "sqlite_hist")]

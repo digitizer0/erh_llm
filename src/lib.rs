@@ -24,6 +24,8 @@ pub mod provider;
 mod ollama;
 #[cfg(feature = "mistral")]
 mod mistral;
+#[cfg(feature = "openai")]
+mod openai;
 //mod mistral_client;
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
@@ -54,7 +56,7 @@ pub use embedding::{
 pub use embedding::{OllamaConfig as OllamaEmbeddingConfig, OllamaEmbeddingProvider};
 #[cfg(all(feature="embedding",not(feature="native")))]
 pub use embedding::{EmbeddingClient, EmbeddingError, EmbeddingProvider};
-pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig};
+pub use provider::{LlmProvider, OllamaConfig, AnthropicConfig, MistralConfig, OpenAiConfig};
 #[cfg(feature = "native")]
 pub use provider::NativeConfig;
 #[cfg(feature = "native")]
@@ -67,6 +69,8 @@ pub use ollama::ModelOptions;
 pub use anthropic::{AnthropicProvider, AnthropicOptions};
 #[cfg(feature = "mistral")]
 pub use mistral::{MistralProvider, MistralOptions};
+#[cfg(feature = "openai")]
+pub use openai::{OpenAiProvider, OpenAiOptions};
 pub use history::HistoryConfig;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -171,6 +175,12 @@ pub enum LLM {
     MistralAI(String, ModelConfig),
     /// The Anthropic Claude API. Contains the API key and model config.
     Anthropic(String, ModelConfig),
+    /// An OpenAI-compatible server (llama.cpp `llama-server`, vLLM, the OpenAI
+    /// API, ...). Fields: `(base_url, api_key, model_config)`. `base_url` is
+    /// the API root including the version segment, e.g.
+    /// `http://host:8080/v1`; `api_key` is `None` for servers without
+    /// authentication. Requires the `openai` feature.
+    OpenAi(String, Option<String>, ModelConfig),
     /// A native llama-cpp model running locally (e.g. on Intel Arc via Vulkan).
     /// Requires the `native` / `intel-arc` feature flag.
     #[cfg(feature = "native")]
@@ -687,6 +697,18 @@ impl Query {
                         #[cfg(feature = "tools")] self.components.as_ref(),
                     ).await?
             }
+            #[cfg(feature = "openai")]
+            LLM::OpenAi(base_url, api_key, model) => {
+                use crate::provider::LlmProvider;
+                let history = self.read_history()?;
+                let _turn = self.admit(gate::Provider::OpenAi).await?;
+                openai::OpenAiProvider::with_base_url(base_url.clone(), api_key.clone())
+                    .chat_with_system(
+                        model, history, openai::OpenAiOptions::for_model(model),
+                        system, user_query,
+                        #[cfg(feature = "tools")] self.components.as_ref(),
+                    ).await?
+            }
             #[cfg(feature="anthropic")]
             LLM::Anthropic(api_key, model) => {
                 let history = self.read_history()?;
@@ -785,6 +807,17 @@ impl Query {
                         #[cfg(feature = "tools")] self.components.as_ref(),
                     ).await?
             }
+            #[cfg(feature = "openai")]
+            LLM::OpenAi(base_url, api_key, model) => {
+                use crate::provider::LlmProvider;
+                let history = self.read_history()?;
+                let _turn = self.admit(gate::Provider::OpenAi).await?;
+                openai::OpenAiProvider::with_base_url(base_url.clone(), api_key.clone())
+                    .chat(
+                        model, history, openai::OpenAiOptions::for_model(model), text,
+                        #[cfg(feature = "tools")] self.components.as_ref(),
+                    ).await?
+            }
             #[cfg(feature="anthropic")]
             LLM::Anthropic(api_key, model) => {
                 let history = self.read_history()?;
@@ -838,6 +871,12 @@ impl Query {
             LLM::MistralAI(..) => {
                 return Err(ErhLlmError::ConfigError(
                     "Mistral support is not compiled in; enable the `mistral` feature".into(),
+                ));
+            }
+            #[cfg(not(feature = "openai"))]
+            LLM::OpenAi(..) => {
+                return Err(ErhLlmError::ConfigError(
+                    "OpenAI support is not compiled in; enable the `openai` feature".into(),
                 ));
             }
             #[cfg(not(feature = "anthropic"))]
@@ -980,7 +1019,7 @@ impl Query {
         // When tools are registered and allowed, answer through the tool loop
         // instead (one chunk) so a stream never silently ignores a tool.
         let use_tool_loop = match &self.connection {
-            LLM::Ollama(_, _, m) | LLM::MistralAI(_, m) | LLM::Anthropic(_, m) => {
+            LLM::Ollama(_, _, m) | LLM::MistralAI(_, m) | LLM::Anthropic(_, m) | LLM::OpenAi(_, _, m) => {
                 self.tools_requested(m)
             }
             _ => false,
@@ -1009,6 +1048,18 @@ impl Query {
                 mistral::MistralProvider::with_api_key(api_key.clone())
                     .stream_chat_with_system(
                         model, history, mistral::MistralOptions::for_model(model),
+                        composed.system, composed.user,
+                        on_chunk,
+                        #[cfg(feature = "tools")] self.components.as_ref(),
+                    ).await?
+            }
+            #[cfg(feature = "openai")]
+            LLM::OpenAi(base_url, api_key, model) => {
+                use crate::provider::LlmProvider;
+                let _turn = self.admit(gate::Provider::OpenAi).await?;
+                openai::OpenAiProvider::with_base_url(base_url.clone(), api_key.clone())
+                    .stream_chat_with_system(
+                        model, history, openai::OpenAiOptions::for_model(model),
                         composed.system, composed.user,
                         on_chunk,
                         #[cfg(feature = "tools")] self.components.as_ref(),
