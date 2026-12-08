@@ -1,5 +1,6 @@
 //! Concrete operation implementations
 
+#[cfg(feature = "native")]
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -10,10 +11,10 @@ use crate::native::{MyLlamaCppConfig, model_cache::ModelCache};
 use crate::native::chat::{ChatSession, ChatMessage};
 
 use super::types::*;
-#[cfg(feature = "native")]
 use super::native_queue::QueueableOperation;
 
 /// A concrete LLM query operation
+#[cfg(feature = "native")]
 pub struct LlmQueryOperation {
     metadata: OperationMetadata,
     config: MyLlamaCppConfig,
@@ -23,6 +24,7 @@ pub struct LlmQueryOperation {
     model_cache: Arc<ModelCache>,
 }
 
+#[cfg(feature = "native")]
 impl LlmQueryOperation {
     /// Create a new LLM query operation
     pub fn new(
@@ -52,6 +54,7 @@ impl LlmQueryOperation {
     }
 }
 
+#[cfg(feature = "native")]
 #[async_trait::async_trait]
 impl QueueableOperation for LlmQueryOperation {
     async fn execute(&self) -> Result<String> {

@@ -15,8 +15,9 @@
 //!
 //! # Cargo features
 //!
-//! `mistral` and `anthropic` are opt-in; `native` (via `intel-arc` or `cuda`) is
-//! required by the queue module.
+//! `mistral` and `anthropic` are opt-in. `native` (via `intel-arc` or `cuda`)
+//! adds the local llama.cpp backend; `intel-arc` is on by default, and the
+//! crate also builds without it (`default-features = false`).
 
 mod history;
 mod composer;
@@ -73,6 +74,7 @@ pub use mistral::{MistralProvider, MistralOptions};
 pub use openai::{OpenAiProvider, OpenAiOptions};
 pub use history::HistoryConfig;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "native")]
 use std::sync::Arc;
 
 use crate::history::HistoryTrait;

@@ -14,8 +14,9 @@ Each item carries one of these labels:
 - **Open question** – needs a decision before anything can be done.
 
 Fixed in the same round and therefore not listed: the sticky `Query` cancel
-flag, feedback for the SQLite and MySQL history backends, and `noemoji`
-stripping non-emoji text up to U+FFFF.
+flag, feedback for the SQLite and MySQL history backends, `noemoji`
+stripping non-emoji text up to U+FFFF, and the library not building without
+the `native` feature.
 
 ## Emoji stripping (`demoji!`, `ChatMessage::noemoji`)
 
@@ -52,10 +53,11 @@ stripping non-emoji text up to U+FFFF.
 
 ## Does not build
 
-- **Confirmed** – No build without the `native` feature:
-  `--no-default-features` gives 21 compile errors. The queue module and
-  `impl From<HFError>` in `src/errors.rs` are not feature-gated, so a consumer
-  that only wants Ollama or a cloud provider must compile llama.cpp.
+- **Confirmed** – The live harness (`tests/providers`, `tests/interference`)
+  does not compile without the `native` feature: it uses `LLM::Native`,
+  `MyLlamaCppConfig`, `Query::with_model_cache`, `Query::cancel` and
+  `Query::cancel_flag` without feature gates (8 errors per test binary). The
+  library and its unit tests do build without `native` since this round.
 - **Confirmed** – `cargo bench`: `benches/llama_cpp_benchmark.rs` is missing
   four fields in its `LlamaCppConfig` initialiser (`normalize`, `pooling`,
   `queue_depth` and one more).

@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[cfg(feature = "native")]
 use super::native_queue::{NativeQueue, NativeQueueConfig, QueueableOperation};
 use super::query_router::QueryRouter;
 use super::rate_limited_queue::RateLimitedQueue;
@@ -68,21 +67,11 @@ impl QueueManager {
     }
 
     /// Execute an operation with automatic routing
-    #[cfg(feature = "native")]
     pub async fn execute<O>(&self, operation: O) -> crate::errors::Result<String>
     where
         O: QueueableOperation + 'static,
     {
         self.router.route(operation).await
-    }
-
-    /// Fallback execution method when native feature is not available
-    #[cfg(not(feature = "native"))]
-    pub async fn execute<O>(&self, operation: O) -> crate::errors::Result<String>
-    where
-        O: std::future::Future<Output = crate::errors::Result<String>> + 'static,
-    {
-        operation.await
     }
 
     /// The queue serving one non-native provider (`"ollama"`, `"mistral"`, `"anthropic"`),

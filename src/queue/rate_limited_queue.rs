@@ -22,7 +22,6 @@ use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(feature = "native")]
 use super::native_queue::QueueableOperation;
 use super::types::OperationMetadata;
 use super::types::{QueueEvent, QueueEventHandler, QueueStats};

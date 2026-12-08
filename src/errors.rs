@@ -106,6 +106,7 @@ pub enum ErhLlmError {
 
 pub type Result<T> = std::result::Result<T, ErhLlmError>;
 
+#[cfg(feature = "native")]
 impl From<huggingface_hub::error::HFError> for ErhLlmError {
     fn from(err: huggingface_hub::error::HFError) -> Self {
         ErhLlmError::HuggingFaceError(err.to_string())
