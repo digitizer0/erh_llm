@@ -284,9 +284,10 @@ pub struct Query {
     /// Priority used when queueing for the provider's admission gate
     /// (interactive traffic is served before batch work).
     priority: crate::gate::Priority,
-    /// Stop flag for the in-flight native generation (set by
-    /// [`Query::cancel`] or by the generation gate when the request is
-    /// abandoned); polled between tokens by the generation loop.
+    /// Cancel request for this query's native generation (set by
+    /// [`Query::cancel`] or through [`Query::cancel_flag`]); read by the
+    /// generation and cleared when that generation ends, so the query can
+    /// be reused.
     #[cfg(feature="native")]
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Per-request sampling overrides for the native backend (layered over the
@@ -471,13 +472,14 @@ impl Query {
         *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Requests cancellation of this query's in-flight native generation.
+    /// Requests cancellation of this query's native generation.
     ///
-    /// The generation loop polls the flag between tokens and aborts with
-    /// [`ErhLlmError::Cancelled`] at the next token boundary. Safe to call at
-    /// any time: before generation starts it arms the flag so the first loop
-    /// iteration aborts; after generation it is a no-op. For non-native
-    /// backends this is a no-op.
+    /// The generation aborts with [`ErhLlmError::Cancelled`]: a streaming
+    /// generation at its next token boundary, a non-streaming one within
+    /// about 50 ms. A request applies to one generation — the one in flight,
+    /// or the next one when none is running — and is cleared when that
+    /// generation ends (answer, error or abandoned call), so the query can be
+    /// reused afterwards. For non-native backends this is a no-op.
     ///
     /// Typical use: an SSE handler notices the client disconnected (its
     /// channel sends fail) and cancels the query so a runaway generation does
@@ -723,6 +725,7 @@ impl Query {
             #[cfg(feature="native")]
             LLM::Native(qwen_config) => {
                 use crate::native::chat::ChatSession;
+                let _cancel_consumed = ClearCancelOnDrop(&self.cancel);
                 let history = self.read_history()?;
 
                 // Use ModelCache to load and cache the model
@@ -746,7 +749,6 @@ impl Query {
                 let max_think = qwen_config.max_think_tokens;
                 // Admission happens per generation round inside `agent::chat`
                 // (QueueFull/TimeoutError propagate; facades map them to 503/504).
-                let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
                 let response = crate::native::agent::chat(
                     std::sync::Arc::clone(&model),
                     messages,
@@ -757,9 +759,7 @@ impl Query {
                     self.sampling,
                     self.native_admission(),
                 )
-                .await;
-                abandon.disarm();
-                let response = response?;
+                .await?;
                 *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = response.stats;
                 response.message.content
             }
@@ -831,6 +831,7 @@ impl Query {
             #[cfg(feature="native")]
             LLM::Native(qwen_config) => {
                 use crate::native::chat::ChatSession;
+                let _cancel_consumed = ClearCancelOnDrop(&self.cancel);
                 let history = self.read_history()?;
 
                 // Use ModelCache to load and cache the model
@@ -850,7 +851,6 @@ impl Query {
                 let max_think = qwen_config.max_think_tokens;
                 // Admission happens per generation round inside `agent::chat`
                 // (QueueFull/TimeoutError propagate; facades map them to 503/504).
-                let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
                 let response = crate::native::agent::chat(
                     std::sync::Arc::clone(&model),
                     messages,
@@ -861,9 +861,7 @@ impl Query {
                     self.sampling,
                     self.native_admission(),
                 )
-                .await;
-                abandon.disarm();
-                let response = response?;
+                .await?;
                 *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = response.stats;
                 response.message.content
             }
@@ -946,6 +944,7 @@ impl Query {
             return Err(ErhLlmError::ConfigError("native_turn requires a native connection".into()));
         };
         let qwen_config = qwen_config.clone();
+        let _cancel_consumed = ClearCancelOnDrop(&self.cancel);
         let model_cache = self.model_cache.as_ref().expect("ModelCache not initialized");
         let model_key = qwen_config.model_path.to_string_lossy().into_owned();
         let ttl = self.model_cache_ttl.unwrap_or(std::time::Duration::from_secs(300));
@@ -972,8 +971,7 @@ impl Query {
                 .await?
             }
             None => {
-                let mut abandon = CancelOnDrop::armed(Arc::clone(&self.cancel));
-                let reply = crate::native::agent::chat(
+                crate::native::agent::chat(
                     Arc::clone(&model),
                     messages,
                     mode,
@@ -983,9 +981,7 @@ impl Query {
                     self.sampling,
                     self.native_admission(),
                 )
-                .await;
-                abandon.disarm();
-                reply?
+                .await?
             }
         };
         *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner()) = reply.stats;
@@ -1081,6 +1077,7 @@ impl Query {
             #[cfg(feature = "native")]
             LLM::Native(qwen_config) => {
                 use crate::native::chat::ChatSession;
+                let _cancel_consumed = ClearCancelOnDrop(&self.cancel);
 
                 let model_cache = self.model_cache.as_ref().expect("ModelCache not initialized");
                 let model_key = qwen_config.model_path.to_string_lossy().into_owned();
@@ -1181,16 +1178,20 @@ impl Query {
 
 
 
-/// Strips all emoji characters from a string expression and returns a `String`.
+/// Strips emoji characters from a string expression and returns a `String`.
 ///
 /// Uses a regex that covers the most common Unicode emoji ranges: emoticons,
 /// symbols & pictographs, transport & map symbols, and regional indicator flags.
+/// In the dingbat and symbol ranges only the characters Unicode classifies as
+/// emoji are removed (plus the variation selectors that follow them), so other
+/// text in those ranges — CJK, kana, Hangul, mathematical letters, `✓` — is kept.
 ///
 /// # Example
 /// ```
 /// use erh_llm::demoji;
 /// let clean = demoji!("Hello 🌍!");
 /// assert_eq!(clean, "Hello !");
+/// assert_eq!(demoji!("日本語 ✓ ⭐"), "日本語 ✓ ");
 /// ```
 #[macro_export]
 macro_rules! demoji {
@@ -1202,8 +1203,10 @@ macro_rules! demoji {
             "\u{01F300}-\u{01F5FF}", // symbols & pictographs
             "\u{01F680}-\u{01F6FF}", // transport & map symbols
             "\u{01F1E0}-\u{01F1FF}", // flags (iOS)
-            "\u{002702}-\u{0027B0}",
-            "\u{0024C2}-\u{01F251}",
+            // These two ranges also span ordinary text (U+24C2–U+1F251 holds
+            // CJK, kana, Hangul and more), so only their emoji are matched.
+            "[[\u{002702}-\u{0027B0}\u{0024C2}-\u{01F251}]",
+            "&&[\\p{Emoji}\u{FE0E}\u{FE0F}]]",
             "]+",
         )).unwrap();
         regex.replace_all(&$string, "").to_string()
@@ -1264,35 +1267,72 @@ mod tests {
         .with_history(vec![]);
         assert!(q.read_history().unwrap().is_empty());
     }
-}
 
-/// Sets a cancel flag when dropped while armed.
-///
-/// Used around `spawn_blocking` generation: if the awaiting future is dropped
-/// (request timeout, client gone) the blocking thread keeps running, so the
-/// flag tells its token loop to stop. Disarmed on normal completion so a
-/// reused `Query` is not left cancelled.
-#[cfg(feature = "native")]
-struct CancelOnDrop(Option<Arc<std::sync::atomic::AtomicBool>>);
+    /// A cancel request is consumed by the native call that follows it, so a
+    /// reused query is not left cancelled.
+    #[tokio::test]
+    async fn cancel_request_is_cleared_when_the_native_call_ends() {
+        use std::sync::atomic::Ordering;
 
-#[cfg(feature = "native")]
-impl CancelOnDrop {
-    /// Creates an armed guard for `flag`.
-    fn armed(flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        Self(Some(flag))
+        let q = Query::new(
+            LLM::Native(crate::native::model::LlamaCppConfig::new(
+                "/nonexistent/erh_llm-test.gguf",
+            )),
+            HistoryConfig::None,
+        );
+        q.cancel();
+        assert!(q.cancel_flag().load(Ordering::Acquire));
+
+        // The model file does not exist, so the call ends in an error.
+        let ended = q.send_raw(UserPrompt::Default("hi".into())).await;
+        assert!(ended.is_err());
+        assert!(
+            !q.cancel_flag().load(Ordering::Acquire),
+            "the cancel request must not outlive the call it was consumed by"
+        );
     }
 
-    /// Disarms the guard so dropping it no longer sets the flag.
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-#[cfg(feature = "native")]
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(flag) = self.0.take() {
-            flag.store(true, std::sync::atomic::Ordering::Release);
+    /// Text that merely shares a code-point range with emoji survives `noemoji`.
+    #[test]
+    fn noemoji_keeps_non_emoji_text() {
+        let msg = ChatMessage {
+            user_message: "Hej 中文 ✓ → € 😀 日本語 slut".into(),
+            bot_response: "한국어 かな カナ 𝑥 ∑ ─ ■ ﬁ".into(),
+            ..Default::default()
         }
+        .noemoji();
+        assert_eq!(msg.user_message, "Hej 中文 ✓ → €  日本語 slut");
+        assert_eq!(msg.bot_response, "한국어 かな カナ 𝑥 ∑ ─ ■ ﬁ");
+    }
+
+    /// Emoji in the dingbat and symbol ranges are still removed, together with
+    /// the variation selector that follows them.
+    #[test]
+    fn noemoji_still_removes_emoji_in_the_shared_ranges() {
+        let msg = ChatMessage {
+            user_message: "a☀b⭐c✂d❤\u{FE0F}e🀄f🅰g✅h".into(),
+            bot_response: "x😀y🌍z🚀w🇸🇪v".into(),
+            ..Default::default()
+        }
+        .noemoji();
+        assert_eq!(msg.user_message, "abcdefgh");
+        assert_eq!(msg.bot_response, "xyzwv");
+    }
+}
+
+/// Clears a query's cancel flag when the native call it guards ends.
+///
+/// A cancel request applies to one generation. Clearing the flag on every way
+/// out (answer, error, or the awaiting future being dropped) keeps a reused
+/// [`Query`] from failing its next call with [`ErhLlmError::Cancelled`]. A
+/// generation whose awaiter went away is stopped through its own per-round
+/// flag (see `native::agent`), so clearing this one cannot revive it.
+#[cfg(feature = "native")]
+struct ClearCancelOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+#[cfg(feature = "native")]
+impl Drop for ClearCancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }

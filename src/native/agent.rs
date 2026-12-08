@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::errors::{ErhLlmError, Result};
 
@@ -24,6 +25,10 @@ use crate::ComponentRegistry;
 pub const MAX_TOOL_ROUNDS: usize = 10;
 
 const TOOL_CALL_OPEN: &str = "<tool_call>";
+
+/// How often the awaiter of a blocking generation round re-checks the caller's cancel
+/// flag (a plain atomic with no wake-up, so it is polled).
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Hides `<tool_call>` markup from a token stream that is forwarded to a client.
 ///
@@ -230,6 +235,50 @@ async fn after_round(
     Some(reply)
 }
 
+/// Sets a generation round's stop flag when dropped.
+///
+/// Held by the future that awaits a blocking generation: if that future is dropped
+/// (request timeout, client gone) the blocking thread keeps running, so the flag tells
+/// its token loop to stop. The flag is the round's own, never the caller's cancel flag,
+/// so an abandoned request cannot leave a reused `Query` cancelled.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Awaits a blocking generation round and stops it when the caller cancels or goes away.
+///
+/// # Arguments
+/// * `task`   – the blocking generation; its token loop polls `stop`.
+/// * `cancel` – the caller's cancel flag; forwarded to `stop` within [`CANCEL_POLL`].
+/// * `stop`   – the round's own stop flag; also set when this future is dropped.
+///
+/// # Returns
+/// The task's output.
+///
+/// # Errors
+/// The task's [`tokio::task::JoinError`] when it panicked.
+async fn join_stoppable<T>(
+    mut task: tokio::task::JoinHandle<T>,
+    cancel: &AtomicBool,
+    stop: Arc<AtomicBool>,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    let stop = StopOnDrop(stop);
+    loop {
+        match tokio::time::timeout(CANCEL_POLL, &mut task).await {
+            Ok(joined) => return joined,
+            Err(_still_running) => {
+                if cancel.load(Ordering::Acquire) {
+                    stop.0.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
 /// Generates one assistant turn, executing tool calls until a plain-text answer arrives.
 ///
 /// # Arguments
@@ -238,7 +287,8 @@ async fn after_round(
 /// * `mode`      – tool handling (registry loop, pass-through, or none).
 /// * `reasoning` – reasoning mode for this call.
 /// * `max_think` – reasoning token budget (`0` = unlimited).
-/// * `cancel`    – stop flag polled between tokens and between rounds.
+/// * `cancel`    – the caller's cancel flag: checked between rounds and while queued,
+///   and forwarded to the running round within [`CANCEL_POLL`]. Only read here.
 /// * `sampling`  – per-call sampling overrides.
 /// * `admission` – gate used to acquire a turn per round.
 ///
@@ -269,11 +319,19 @@ pub(crate) async fn chat(
         let round_tools: Vec<Tool> = if round < MAX_TOOL_ROUNDS { tools.clone() } else { Vec::new() };
 
         let turn = admission.turn(&cancel).await?;
-        let (m, msgs, r, c) = (Arc::clone(&model), messages.clone(), reasoning.clone(), Arc::clone(&cancel));
+        // The round's own stop flag, not the caller's: stopping a generation whose
+        // awaiter went away must not leave the caller's (reusable) cancel flag set.
+        let stop = turn.stop_flag();
+        let (m, msgs, r, s) = (
+            Arc::clone(&model),
+            messages.clone(),
+            reasoning.clone(),
+            Arc::clone(&stop),
+        );
         // The llama.cpp call is synchronous and can take tens of seconds: keep it off the
         // runtime workers. The turn moves into the task, so it is released only when the
         // generation has really stopped, even if this future is dropped meanwhile.
-        let (reply, stats) = tokio::task::spawn_blocking(move || {
+        let task = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let reply = m.chat_with_reasoning_stoppable(
                 &msgs,
@@ -281,13 +339,14 @@ pub(crate) async fn chat(
                 &round_tools,
                 &r,
                 max_think,
-                Some(&c),
+                Some(&s),
                 Some(&sampling),
             );
             (reply, m.last_stats())
-        })
-        .await
-        .map_err(|e| ErhLlmError::Unknown(e.to_string()))?;
+        });
+        let (reply, stats) = join_stoppable(task, &cancel, stop)
+            .await
+            .map_err(|e| ErhLlmError::Unknown(e.to_string()))?;
         let reply = reply?;
 
         if let Some(message) = after_round(&mode, reply, round, &mut messages).await {
@@ -416,5 +475,84 @@ mod tests {
         let think = format!("{THINK_PREFIX}hmm");
         let out = run(&[&think, "<tool_call>x", &think]);
         assert_eq!(out, vec![think.clone(), think]);
+    }
+
+    /// Stands in for a blocking generation: runs until `stop` is set, then sets `done`.
+    fn generate_until_stopped(
+        stop: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::task::spawn_blocking(move || {
+            while !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            done.store(true, Ordering::Release);
+        })
+    }
+
+    /// Waits (bounded) until the stand-in generation has really ended.
+    async fn ended(done: &AtomicBool) -> bool {
+        for _ in 0..500 {
+            if done.load(Ordering::Acquire) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// The caller's cancel flag stops the running round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_cancel_stops_the_running_round() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let task = generate_until_stopped(Arc::clone(&stop), Arc::clone(&done));
+
+        let canceller = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            canceller.store(true, Ordering::Release);
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), join_stoppable(task, &cancel, stop))
+            .await
+            .expect("a cancelled round must end")
+            .expect("generation task panicked");
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    /// Dropping the awaiter stops the round without touching the caller's cancel flag.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_awaiter_stops_the_round_and_leaves_the_caller_flag() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let task = generate_until_stopped(Arc::clone(&stop), Arc::clone(&done));
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(30),
+            join_stoppable(task, &cancel, Arc::clone(&stop)),
+        )
+        .await;
+
+        assert!(
+            abandoned.is_err(),
+            "the round must still be running when its awaiter is dropped"
+        );
+        assert!(ended(&done).await, "an abandoned round must stop");
+        assert!(
+            !cancel.load(Ordering::Acquire),
+            "the caller's flag must stay clear for reuse"
+        );
+    }
+
+    /// An undisturbed round returns its output.
+    #[tokio::test]
+    async fn finished_round_returns_its_output() {
+        let cancel = AtomicBool::new(false);
+        let task = tokio::task::spawn_blocking(|| 7);
+        let out = join_stoppable(task, &cancel, Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(out.expect("generation task panicked"), 7);
     }
 }

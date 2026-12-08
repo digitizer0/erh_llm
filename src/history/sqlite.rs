@@ -47,6 +47,7 @@ impl SqliteHistory {
                 chatuuid TEXT NOT NULL,
                 user_message TEXT NOT NULL,
                 bot_response TEXT NOT NULL,
+                feedback TEXT DEFAULT NULL,
                 timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
             )",
             [],
@@ -60,13 +61,38 @@ impl SqliteHistory {
     pub fn get_connection(&self) -> std::result::Result<r2d2::PooledConnection<SqliteConnectionManager>, r2d2::Error> {
         self.pool.get()
     }
+
+    /// Adds the `feedback` column to a `chat_history` table that lacks it.
+    ///
+    /// Tables created before the column existed are not changed by
+    /// `CREATE TABLE IF NOT EXISTS`, so the column is added on first use.
+    ///
+    /// * `conn` - connection to the history database.
+    ///
+    /// # Errors
+    /// Returns an [`ErhLlmError::SqliteError`] if the schema cannot be read
+    /// or altered.
+    fn ensure_feedback_column(conn: &rusqlite::Connection) -> Result<(), ErhLlmError> {
+        let has_column = conn
+            .prepare("SELECT 1 FROM pragma_table_info('chat_history') WHERE name = 'feedback'")?
+            .exists([])?;
+        if !has_column {
+            debug!("Adding feedback column to chat_history");
+            conn.execute(
+                "ALTER TABLE chat_history ADD COLUMN feedback TEXT DEFAULT NULL",
+                [],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl HistoryTrait for SqliteHistory {
     /// Inserts a [`ChatMessage`] into the `chat_history` table.
     ///
     /// All fields of `msg` (`user`, `chatuuid`, `user_message`, `bot_response`,
-    /// `timestamp`) are written via a parameterised INSERT statement.
+    /// `timestamp`) are written via a parameterised INSERT statement, and the
+    /// id of the inserted row is written back to `msg.id`.
     ///
     /// # Errors
     /// Returns an error if a connection cannot be obtained from the pool or
@@ -75,12 +101,14 @@ impl HistoryTrait for SqliteHistory {
         if !msg.validate() {
             return Err(ErhLlmError::InvalidMessage("empty user or bot content".into()));
         }
-        let msg = msg.noemoji();
+        let clean = msg.noemoji();
         let conn = self.get_connection()?;
         conn.execute(
             "INSERT INTO chat_history (username, chatuuid, user_message, bot_response) VALUES (?1, ?2, ?3, ?4)",
-            params![msg.user, msg.chatuuid, msg.user_message, msg.bot_response],
+            params![clean.user, clean.chatuuid, clean.user_message, clean.bot_response],
         )?;
+        // The row id is what `set_feedback` addresses later.
+        msg.id = Some(conn.last_insert_rowid());
 
         Ok(())
     }
@@ -126,11 +154,139 @@ impl HistoryTrait for SqliteHistory {
             return Err(ErhLlmError::InvalidFeedback(feedback.to_string()));
         }
         let conn = self.get_connection()?;
+        Self::ensure_feedback_column(&conn)?;
         conn.execute(
             "UPDATE chat_history SET feedback = ?1 WHERE id = ?2",
             params![feedback, message_id],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{History, HistoryConfig};
+
+    /// A database file in a fresh temporary directory (removed with the guard).
+    fn temp_db() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir
+            .path()
+            .join("history.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        (dir, path)
+    }
+
+    /// A valid message for chat `c1`.
+    fn message(text: &str) -> ChatMessage {
+        ChatMessage {
+            user: "u".into(),
+            user_message: text.into(),
+            bot_response: "answer".into(),
+            chatuuid: "c1".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The stored feedback of row `id`.
+    fn feedback_of(history: &SqliteHistory, id: i64) -> Option<String> {
+        let conn = history.get_connection().expect("connection");
+        conn.query_row(
+            "SELECT feedback FROM chat_history WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .expect("row")
+    }
+
+    /// `store` reports the id of the row it inserted.
+    #[test]
+    fn store_assigns_the_row_id() {
+        let (_dir, path) = temp_db();
+        let mut history = SqliteHistory::new(path);
+
+        let (mut first, mut second) = (message("one"), message("two"));
+        history.store(&mut first).expect("store");
+        history.store(&mut second).expect("store");
+
+        let (first_id, second_id) = (first.id.expect("id"), second.id.expect("id"));
+        assert_ne!(first_id, second_id);
+        assert_eq!(history.read("c1").expect("read").len(), 2);
+    }
+
+    /// Feedback set through the `History` front end reaches the SQLite row.
+    #[test]
+    fn feedback_reaches_the_stored_row() {
+        let (_dir, path) = temp_db();
+        let mut history = History::new(HistoryConfig::Sqlite(path.clone()));
+
+        let (mut liked, mut other) = (message("one"), message("two"));
+        history.store(&mut liked).expect("store");
+        history.store(&mut other).expect("store");
+        history
+            .set_feedback(liked.id.expect("id"), "U")
+            .expect("set_feedback");
+
+        let direct = SqliteHistory::new(path);
+        assert_eq!(
+            feedback_of(&direct, liked.id.expect("id")).as_deref(),
+            Some("U")
+        );
+        assert_eq!(feedback_of(&direct, other.id.expect("id")), None);
+    }
+
+    /// Only `"U"` and `"D"` are accepted.
+    #[test]
+    fn invalid_feedback_is_rejected() {
+        let (_dir, path) = temp_db();
+        let mut history = SqliteHistory::new(path);
+        let mut msg = message("one");
+        history.store(&mut msg).expect("store");
+
+        let rejected = history.set_feedback(msg.id.expect("id"), "X");
+        assert!(
+            matches!(rejected, Err(ErhLlmError::InvalidFeedback(_))),
+            "got {rejected:?}"
+        );
+    }
+
+    /// A table created before the `feedback` column existed gets the column
+    /// on first use and keeps its rows.
+    #[test]
+    fn feedback_column_is_added_to_an_older_table() {
+        let (_dir, path) = temp_db();
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE chat_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL,
+                    chatuuid TEXT NOT NULL,
+                    user_message TEXT NOT NULL,
+                    bot_response TEXT NOT NULL,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO chat_history (username, chatuuid, user_message, bot_response)
+                    VALUES ('u', 'c1', 'old question', 'old answer');",
+            )
+            .expect("old schema");
+        }
+
+        let mut history = SqliteHistory::new(path);
+        history
+            .set_feedback(1, "D")
+            .expect("set_feedback on an older table");
+        history
+            .set_feedback(1, "U")
+            .expect("set_feedback once the column exists");
+
+        assert_eq!(feedback_of(&history, 1).as_deref(), Some("U"));
+        assert_eq!(
+            history.read("c1").expect("read")[0].user_message,
+            "old question"
+        );
     }
 }
 

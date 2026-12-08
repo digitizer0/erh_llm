@@ -23,8 +23,10 @@
 //!   next waiter automatically. Setting the caller's flag passed to
 //!   [`acquire_with_stop`](GenerationGate::acquire_with_stop) while queued
 //!   returns [`ErhLlmError::Cancelled`] within ~50 ms. The gate does not stop a
-//!   running generation itself: generation loops poll the caller's flag
-//!   (`Query::cancel`), and native callers move the waiter into the blocking
+//!   running generation itself: streaming generation loops poll the caller's
+//!   flag (`Query::cancel`); the blocking native path polls the turn's own
+//!   [`GenerationWaiter::stop_flag`], which its awaiter sets when the caller
+//!   cancels or goes away. Native callers move the waiter into the blocking
 //!   generation task so the slot is freed only when llama.cpp has stopped.
 //!
 //! The gate does not execute anything; callers acquire a turn, run the model
@@ -473,10 +475,11 @@ impl GenerationGate {
 /// A granted generation turn.
 ///
 /// Dropping the waiter releases the turn (waking the next queued request) and
-/// sets the gate-owned stop flag ([`GenerationWaiter::stop_flag`]). Generation
-/// loops in this crate poll the *caller's* flag (`Query::cancel`), not this one;
-/// a caller that wants drop-to-stop must hand [`GenerationWaiter::stop_flag`] to
-/// its own loop. Hold the waiter for exactly as long as generation runs.
+/// sets the gate-owned stop flag ([`GenerationWaiter::stop_flag`]). Streaming
+/// generation loops in this crate poll the *caller's* flag (`Query::cancel`),
+/// not this one; the blocking native path hands [`GenerationWaiter::stop_flag`]
+/// to its loop to get drop-to-stop, and any other caller that wants that must
+/// do the same. Hold the waiter for exactly as long as generation runs.
 #[derive(Debug)]
 pub struct GenerationWaiter {
     gate: Arc<GenerationGate>,

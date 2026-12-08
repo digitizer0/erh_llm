@@ -95,7 +95,8 @@ impl HistoryTrait for MysqlHistory {
     ///
     /// The message is validated via [`ChatMessage::validate`] and sanitised
     /// with [`ChatMessage::noemoji`] before insertion.  The INSERT uses a
-    /// parameterised query to prevent SQL injection.
+    /// parameterised query to prevent SQL injection.  The id of the inserted
+    /// row is written back to `msg.id`.
     ///
     /// # Errors
     /// Returns an error if validation fails, if a connection cannot be
@@ -104,13 +105,23 @@ impl HistoryTrait for MysqlHistory {
         if !msg.validate() {
             return Err(ErhLlmError::InvalidMessage("empty user or bot content".into()));
         }
-        let msg = msg.noemoji();
+        let clean = msg.noemoji();
         let mut conn = self.get_connection()?;
-        let params = (msg.user, msg.chatuuid, msg.user_message, msg.bot_response);
-        conn.exec_drop(
-            "INSERT INTO chat_history (username, chatuuid, user_message, bot_response) VALUES (?, ?, ?, ?)",
-            params,
-        )?; 
+        let params = (
+            clean.user,
+            clean.chatuuid,
+            clean.user_message,
+            clean.bot_response,
+        );
+        let inserted_id = conn
+            .exec_iter(
+                "INSERT INTO chat_history (username, chatuuid, user_message, bot_response) VALUES (?, ?, ?, ?)",
+                params,
+            )?
+            .last_insert_id();
+        // The row id is what `set_feedback` addresses later. An id beyond
+        // `i64` cannot be represented in `ChatMessage` and is left unset.
+        msg.id = inserted_id.and_then(|id| i64::try_from(id).ok());
         Ok(())
     }
 

@@ -189,7 +189,26 @@ impl HistoryTrait for History {
         Ok(vec![])
     }
 
+    /// Delegates to the active backend's [`HistoryTrait::set_feedback`]
+    /// implementation, in the same priority order as [`HistoryTrait::store`]
+    /// (SQLite → MySQL → MSSQL).
+    ///
+    /// # Errors
+    /// Returns [`ErhLlmError::NoHistoryBackend`] if no backend is active, or
+    /// propagates the backend-specific error otherwise.
     fn set_feedback(&mut self, message_id: i64, feedback: &str) -> Result<(), ErhLlmError> {
+#[cfg(feature="sqlite_hist")]
+        if let Some(x) = &mut self.sqlite {
+            debug!("Setting feedback via sqlite history");
+            return x.set_feedback(message_id, feedback);
+        }
+
+#[cfg(feature="mysql_hist")]
+        if let Some(x) = &mut self.mysql {
+            debug!("Setting feedback via mysql history");
+            return x.set_feedback(message_id, feedback);
+        }
+
 #[cfg(feature="mssql_hist")]
         if let Some(x) = &mut self.mssql {
             debug!("Setting feedback via mssql history");
