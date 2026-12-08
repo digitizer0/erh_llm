@@ -198,6 +198,9 @@ pub enum UserPrompt {
     /// Use the model already configured on the [`Query`].
     Default(String),
     /// Override the model for this single request. Fields: `(model_config, prompt)`.
+    ///
+    /// The override replaces the whole [`ModelConfig`] of the connection. The
+    /// native backend does not support it and answers with a `ConfigError`.
     Model(ModelConfig, String),
 }
 
@@ -579,7 +582,7 @@ impl Query {
     }
 
     /// Sends a raw prompt string to the LLM using the default model configuration,
-    /// then persists the resulting [`ChatMessage`] to the history backend.
+    /// then persists the exchange (`prompt` and the answer) to the history backend.
     ///
     /// Prefer [`Query::execute`] for structured queries that include context,
     /// constraints, and style. Use this method when you want to send an already
@@ -590,8 +593,15 @@ impl Query {
     /// is logged and the answer is still returned; `last_message_id` is then
     /// `None`.
     pub async fn send(&mut self, prompt: String) -> Result<String> {
-        let resp = self.send_raw(UserPrompt::Default(prompt)).await?;
-        let mut msg = ChatMessage { id: None, user: self.setup.user.clone(), user_message: self.setup.prompt.clone(), bot_response: resp.clone(), timestamp: 0, chatuuid: self.setup.chatuuid.clone() };
+        let resp = self.send_raw(UserPrompt::Default(prompt.clone())).await?;
+        let mut msg = ChatMessage {
+            id: None,
+            user: self.setup.user.clone(),
+            user_message: prompt,
+            bot_response: resp.clone(),
+            timestamp: 0,
+            chatuuid: self.setup.chatuuid.clone(),
+        };
         debug!("Storing message in history: {msg:?}");
         // The answer is already generated: a history failure must not discard it.
         if let Some(history) = &mut self.history
@@ -793,12 +803,13 @@ impl Query {
     /// # Errors
     /// Returns an error if the underlying LLM client reports a failure.
     pub async fn send_raw(&self, prompt: UserPrompt) -> Result<String> {
-        let (text, _model) = match prompt {
-            UserPrompt::Default(p) => (p, ModelConfig::default()),
-            UserPrompt::Model(model, p) => (p, model),
+        let (text, model_override) = match prompt {
+            UserPrompt::Default(p) => (p, None),
+            UserPrompt::Model(model, p) => (p, Some(model)),
         };
         let resp = match &self.connection {
             LLM::Ollama(host, port, model) => {
+                let model = model_override.as_ref().unwrap_or(model);
                 let history = self.read_history()?;
                 let _turn = self.admit(gate::Provider::Ollama).await?;
                 ollama::ollama_chat(
@@ -809,6 +820,7 @@ impl Query {
             #[cfg(feature = "mistral")]
             LLM::MistralAI(api_key, model) => {
                 use crate::provider::LlmProvider;
+                let model = model_override.as_ref().unwrap_or(model);
                 let history = self.read_history()?;
                 let _turn = self.admit(gate::Provider::Mistral).await?;
                 mistral::MistralProvider::with_api_key(api_key.clone())
@@ -820,6 +832,7 @@ impl Query {
             #[cfg(feature = "openai")]
             LLM::OpenAi(base_url, api_key, model) => {
                 use crate::provider::LlmProvider;
+                let model = model_override.as_ref().unwrap_or(model);
                 let history = self.read_history()?;
                 let _turn = self.admit(gate::Provider::OpenAi).await?;
                 openai::OpenAiProvider::with_base_url(base_url.clone(), api_key.clone())
@@ -830,6 +843,7 @@ impl Query {
             }
             #[cfg(feature="anthropic")]
             LLM::Anthropic(api_key, model) => {
+                let model = model_override.as_ref().unwrap_or(model);
                 let history = self.read_history()?;
                 let _turn = self.admit(gate::Provider::Anthropic).await?;
                 anthropic::anthropic_chat(
@@ -841,6 +855,13 @@ impl Query {
             #[cfg(feature="native")]
             LLM::Native(qwen_config) => {
                 use crate::native::chat::ChatSession;
+                // A native model is a GGUF file, which a `ModelConfig` cannot name.
+                if let Some(requested) = &model_override {
+                    return Err(ErhLlmError::ConfigError(format!(
+                        "model override '{}' is not supported by the native backend",
+                        requested.model
+                    )));
+                }
                 let _cancel_consumed = ClearCancelOnDrop(&self.cancel);
                 let history = self.read_history()?;
 
@@ -1162,12 +1183,13 @@ impl Query {
     ///
     /// Returns an empty string if no classification criteria have been set via
     /// [`Query::_classify`]. The raw LLM response is returned as-is; callers are
-    /// responsible for parsing the result.
+    /// responsible for parsing the result. The exchange is not written to the
+    /// chat history: it is not a turn of the conversation.
     pub async fn classify_query(&mut self) -> Result<String> {
 
         let r = if let Some(classification) = &self.classification {
             let prompt = format!("QUERY: Classify following prompt by these criteria: {}\n\nPROMPT: {}", classification, self.setup.prompt);
-            self.send(prompt).await?
+            self.send_raw(UserPrompt::Default(prompt)).await?
         } else {
             String::new()
         };
@@ -1318,8 +1340,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let database = dir.path().join("history.sqlite");
 
-        // `setup.prompt` stays empty: every history backend rejects the turn
-        // as invalid, and without `sqlite_hist` there is no backend at all.
+        // The stored user message is empty in both calls: every history
+        // backend rejects the turn as invalid, and without `sqlite_hist`
+        // there is no backend at all.
         let mut q = Query::new(
             LLM::Ollama(
                 format!("http://{host}"),
@@ -1329,13 +1352,103 @@ mod tests {
             HistoryConfig::Sqlite(database.to_string_lossy().into_owned()),
         );
 
-        let answer = q.send("ping".into()).await;
+        let answer = q.send(String::new()).await;
         assert_eq!(answer.expect("the answer must be returned"), "pong");
         assert_eq!(q.last_message_id, None);
 
         let answer = q.send_with_system("be brief".into(), "ping".into()).await;
         assert_eq!(answer.expect("the answer must be returned"), "pong");
         assert_eq!(q.last_message_id, None);
+    }
+
+    /// An Ollama query against `server`, with history in `history`.
+    fn ollama_query(server: &mockito::Server, history: HistoryConfig) -> Query {
+        let address = server.host_with_port();
+        let (host, port) = address.rsplit_once(':').expect("host:port");
+        Query::new(
+            LLM::Ollama(
+                format!("http://{host}"),
+                port.parse().expect("port"),
+                ModelConfig::new("configured"),
+            ),
+            history,
+        )
+    }
+
+    /// A chat endpoint that answers "pong" to requests for `model` only.
+    async fn pong_for_model(server: &mut mockito::Server, model: &str) -> mockito::Mock {
+        server
+            .mock("POST", "/api/chat")
+            .match_body(mockito::Matcher::PartialJson(
+                serde_json::json!({ "model": model }),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":{"role":"assistant","content":"pong"},"done":true}"#)
+            .create_async()
+            .await
+    }
+
+    /// `UserPrompt::Model` replaces the connection's model for that request.
+    #[tokio::test]
+    async fn model_override_is_sent_to_the_backend() {
+        let mut server = mockito::Server::new_async().await;
+        let other = pong_for_model(&mut server, "other").await;
+        let configured = pong_for_model(&mut server, "configured").await;
+        let q = ollama_query(&server, HistoryConfig::None);
+
+        let overridden = UserPrompt::Model(ModelConfig::new("other"), "ping".into());
+        assert_eq!(q.send_raw(overridden).await.expect("override"), "pong");
+        other.assert_async().await;
+
+        let default = UserPrompt::Default("ping".into());
+        assert_eq!(q.send_raw(default).await.expect("default"), "pong");
+        configured.assert_async().await;
+    }
+
+    /// The native backend cannot honour a model override and says so.
+    #[tokio::test]
+    async fn model_override_is_rejected_by_the_native_backend() {
+        let q = Query::new(
+            LLM::Native(crate::native::model::LlamaCppConfig::new(
+                "/nonexistent/erh_llm-test.gguf",
+            )),
+            HistoryConfig::None,
+        );
+        let overridden = UserPrompt::Model(ModelConfig::new("other"), "ping".into());
+        let rejected = q.send_raw(overridden).await;
+        assert!(
+            matches!(&rejected, Err(ErhLlmError::ConfigError(m)) if m.contains("other")),
+            "got {rejected:?}"
+        );
+    }
+
+    /// `send` stores the prompt it sent, and classification stores nothing.
+    #[cfg(feature = "sqlite_hist")]
+    #[tokio::test]
+    async fn send_stores_its_prompt_and_classification_stores_nothing() {
+        let mut server = mockito::Server::new_async().await;
+        let _chat = pong_for_model(&mut server, "configured").await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("history.sqlite");
+        let mut q = ollama_query(
+            &server,
+            HistoryConfig::Sqlite(database.to_string_lossy().into_owned()),
+        );
+        q.setup.chatuuid = "c1".into();
+        q.setup.prompt = "the setup prompt".into();
+
+        q._classify("greeting or question".into())
+            .await
+            .expect("classify");
+        assert!(q.read_history().expect("history").is_empty());
+
+        q.send("the sent prompt".into()).await.expect("send");
+        let stored = q.read_history().expect("history");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].user_message, "the sent prompt");
+        assert_eq!(stored[0].bot_response, "pong");
+        assert!(q.last_message_id.is_some());
     }
 
     /// Text up to U+FFFF that is not emoji survives `noemoji`.

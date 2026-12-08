@@ -22,7 +22,10 @@ Fixed in the same round and therefore not listed:
 - `send` and `send_with_system` discarding the answer when history could not
   be stored (the failure is now logged, as in `stream_execute`);
 - the doctest in `src/native/mod.rs`, `cargo bench`, and the dev shell missing
-  sqlite, openssl and pkg-config.
+  sqlite, openssl and pkg-config;
+- `send` storing `setup.prompt` instead of the prompt it sent, and
+  `classify_query` writing its exchange into the chat history;
+- `UserPrompt::Model` being ignored by `send_raw`.
 
 ## Emoji stripping (`demoji!`, `ChatMessage::noemoji`)
 
@@ -70,15 +73,13 @@ Fixed in the same round and therefore not listed:
 
 ## `Query`
 
-- **Confirmed** – `send` stores `setup.prompt` instead of the prompt it sent.
-  `classify_query` therefore writes the classification reply into the chat
-  history as a normal turn, and `send` with an empty `setup.prompt` and a
-  history backend fails with `InvalidMessage`.
-- **Confirmed** – `UserPrompt::Model` is ignored: `send_raw` reads the model
-  override into `_model` and never uses it.
 - **Confirmed** – `Query::get_history` and `Query::set_chat_feedback` panic for
   `HistoryConfig::None` and `HistoryConfig::Unknown` (`History::new` in
   `src/history/mod.rs`).
+- **Confirmed** – `UserPrompt::Model` is rejected by the native backend with
+  a `ConfigError`: a `ModelConfig` cannot name a GGUF file. The private,
+  unused `_summarize_history` asks for the model `mistral` this way and would
+  fail on a native connection.
 
 ## History backends
 
