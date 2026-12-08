@@ -464,6 +464,7 @@ fn gate_provider(backend: Backend) -> Provider {
         Backend::Ollama => Provider::Ollama,
         Backend::Mistral => Provider::Mistral,
         Backend::Anthropic => Provider::Anthropic,
+        Backend::OpenAi => Provider::OpenAi,
     }
 }
 

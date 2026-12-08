@@ -1,10 +1,11 @@
-//! The [`LlmProvider`] trait contract, run against the three API backends.
+//! The [`LlmProvider`] trait contract, run against the four API backends.
 //!
 //! Native has no `LlmProvider` implementation (it is reached through `Query`
 //! and covered by `query_suite`), so it is not listed here.
 
 use erh_llm::{
     AnthropicProvider, ErhLlmError, LlmProvider, MistralProvider, ModelConfig, OllamaProvider,
+    OpenAiProvider,
 };
 
 use crate::common::*;
@@ -37,8 +38,17 @@ fn anthropic_fixture() -> Option<(AnthropicProvider, ModelConfig)> {
     ))
 }
 
+/// Builds the live OpenAI-compatible provider, or `None` (skipped) when unconfigured.
+fn openai_fixture() -> Option<(OpenAiProvider, ModelConfig)> {
+    target_or_skip(Backend::OpenAi)?;
+    Some((
+        OpenAiProvider::with_base_url(env("ERH_TEST_OPENAI_URL")?, openai_key()),
+        model(&env("ERH_TEST_OPENAI_MODEL")?),
+    ))
+}
+
 /// Single-turn chat returns an on-topic answer.
-async fn chat<P: LlmProvider>(p: &P, m: &ModelConfig) {
+async fn chat<P: HarnessOptions>(p: &P, m: &ModelConfig) {
     let out = p_chat(p, m, vec![], "Reply with exactly one word: pong")
         .await
         .expect("chat failed");
@@ -46,7 +56,7 @@ async fn chat<P: LlmProvider>(p: &P, m: &ModelConfig) {
 }
 
 /// The system prompt is honoured.
-async fn chat_with_system<P: LlmProvider>(p: &P, m: &ModelConfig) {
+async fn chat_with_system<P: HarnessOptions>(p: &P, m: &ModelConfig) {
     let out = p_chat_sys(
         p,
         m,
@@ -60,7 +70,7 @@ async fn chat_with_system<P: LlmProvider>(p: &P, m: &ModelConfig) {
 }
 
 /// Prior turns are replayed, with and without a system prompt.
-async fn history<P: LlmProvider>(p: &P, m: &ModelConfig) {
+async fn history<P: HarnessOptions>(p: &P, m: &ModelConfig) {
     let past = || vec![turn("My name is Zorblax.", "Nice to meet you, Zorblax.")];
 
     let out = p_chat(p, m, past(), "What is my name? Answer with the name only.")
@@ -81,7 +91,7 @@ async fn history<P: LlmProvider>(p: &P, m: &ModelConfig) {
 }
 
 /// Streaming delivers several chunks that add up to the returned text.
-async fn stream<P: LlmProvider>(p: &P, m: &ModelConfig) {
+async fn stream<P: HarnessOptions>(p: &P, m: &ModelConfig) {
     let (full, chunks) = p_stream(
         p,
         m,
@@ -132,6 +142,7 @@ macro_rules! provider_tests {
 provider_tests!(ollama, ollama_fixture);
 provider_tests!(mistral, mistral_fixture);
 provider_tests!(anthropic, anthropic_fixture);
+provider_tests!(openai, openai_fixture);
 
 /// Checks an embedding vector is non-empty and finite.
 fn assert_vector(v: &[f32]) {
@@ -160,6 +171,19 @@ async fn mistral_embed() {
         .await
         .expect("embed failed");
     assert_vector(&v);
+}
+
+#[tokio::test]
+async fn openai_embed() {
+    let Some((p, _)) = openai_fixture() else { return };
+    let Some(name) = env("ERH_TEST_OPENAI_EMBED_MODEL") else {
+        eprintln!("SKIPPED: ERH_TEST_OPENAI_EMBED_MODEL not set");
+        return;
+    };
+    let a = p.embed(&model(&name), "hello world".into()).await.expect("embed failed");
+    let b = p.embed(&model(&name), "hello world".into()).await.expect("embed failed");
+    assert_vector(&a);
+    assert_eq!(a.len(), b.len(), "dimension must be stable");
 }
 
 /// Anthropic has no embeddings API: a clean, typed error - never a panic.

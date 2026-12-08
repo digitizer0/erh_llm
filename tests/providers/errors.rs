@@ -5,8 +5,8 @@
 use std::time::{Duration, Instant};
 
 use erh_llm::{
-    AnthropicProvider, ErhLlmError, MistralProvider, MyLlamaCppConfig, OllamaProvider, RetryPolicy,
-    LLM,
+    AnthropicProvider, ErhLlmError, MistralProvider, MyLlamaCppConfig, OllamaProvider,
+    OpenAiProvider, RetryPolicy, LLM,
 };
 
 use crate::common::*;
@@ -22,6 +22,20 @@ async fn ollama_unreachable() {
     q.setup.prompt = "hi".into();
     let err = q.execute().await.expect_err("must fail");
     assert!(matches!(err, ErhLlmError::OllamaError(_)), "query: {err:?}");
+}
+
+/// Nothing listens on port 1: expect `OpenAiError`, both via provider and `Query`.
+#[tokio::test]
+async fn openai_unreachable() {
+    let url = "http://127.0.0.1:1/v1";
+    let p = OpenAiProvider::with_base_url(url, None).with_retry(RetryPolicy::none());
+    let err = p_chat(&p, &model("any"), vec![], "hi").await.expect_err("must fail");
+    assert!(matches!(err, ErhLlmError::OpenAiError(_)), "provider: {err:?}");
+
+    let mut q = query_for(LLM::OpenAi(url.into(), None, model("any")));
+    q.setup.prompt = "hi".into();
+    let err = q.execute().await.expect_err("must fail");
+    assert!(matches!(err, ErhLlmError::OpenAiError(_)), "query: {err:?}");
 }
 
 /// A bad Mistral key yields `MistralError` mentioning HTTP 401.

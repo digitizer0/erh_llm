@@ -33,6 +33,8 @@ macro_rules! per_backend {
             async fn mistral() { run(Backend::Mistral).await }
             #[tokio::test(flavor = "multi_thread")]
             async fn anthropic() { run(Backend::Anthropic).await }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn openai() { run(Backend::OpenAi).await }
         }
     )+};
 }

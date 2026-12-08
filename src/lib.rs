@@ -1,8 +1,8 @@
 //! # erh_llm
 //!
 //! A unified abstraction layer for interacting with multiple LLM backends
-//! (Native llama.cpp, Ollama, MistralAI and Anthropic - all usable in one build
-//! and one process) with support for chat history persistence, embeddings,
+//! (Native llama.cpp, Ollama, MistralAI, Anthropic and OpenAI-compatible servers
+//! - all usable in one build and one process) with support for chat history persistence, embeddings,
 //! optional tool/component registries, and query classification.
 //!
 //! # Admission and limits
@@ -10,12 +10,13 @@
 //! Every [`Query`] call is admitted through a per-supplier gate ([`gate`]):
 //! bounded waiting room, priority, concurrency cap and an optional rate limit.
 //! Suppliers never share a limiter, so a backlog on one cannot delay another.
-//! Mistral and Anthropic additionally retry throttled responses ([`retry`]).
+//! Mistral, Anthropic and OpenAI additionally retry throttled responses
+//! ([`retry`]).
 //! Set custom limits once at startup with [`gate::install_provider_gate`].
 //!
 //! # Cargo features
 //!
-//! `mistral` and `anthropic` are opt-in. `native` (via `intel-arc` or `cuda`)
+//! `mistral`, `anthropic` and `openai` are opt-in. `native` (via `intel-arc` or `cuda`)
 //! adds the local llama.cpp backend; `intel-arc` is on by default, and the
 //! crate also builds without it (`default-features = false`).
 

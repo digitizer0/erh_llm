@@ -35,6 +35,9 @@ pub enum OpenAiError {
     Json(#[from] serde_json::Error),
     #[error("Stream ended unexpectedly")]
     StreamEnded,
+    /// The server reported an error inside an already started stream.
+    #[error("server error in stream: {0}")]
+    StreamError(String),
     #[error("invalid UTF-8 in stream: {0}")]
     Utf8(#[from] std::str::Utf8Error),
 }
@@ -236,6 +239,11 @@ pub struct StreamChoice {
 pub struct Delta {
     pub role: Option<String>,
     pub content: Option<String>,
+    /// Reasoning text of a thinking model, as llama.cpp, vLLM and DeepSeek
+    /// send it.
+    pub reasoning_content: Option<String>,
+    /// Reasoning text under the name Ollama and OpenRouter use.
+    pub reasoning: Option<String>,
     /// Tool-call fragments; aggregate them with [`ToolCallAggregator`].
     pub tool_calls: Option<Vec<ToolCallDelta>>,
 }
@@ -383,7 +391,34 @@ fn parse_sse_line(line: &[u8]) -> Option<std::result::Result<SseItem, OpenAiErro
     if data.trim() == "[DONE]" {
         return Some(Ok(SseItem::Done));
     }
-    Some(serde_json::from_str::<StreamChunk>(data).map(SseItem::Chunk).map_err(OpenAiError::Json))
+    Some(match serde_json::from_str::<StreamChunk>(data) {
+        Ok(chunk) => Ok(SseItem::Chunk(chunk)),
+        // Not a chunk: a server that fails mid-stream sends an error object
+        // instead. Report what it says rather than the failed chunk parse.
+        Err(not_a_chunk) => Err(match stream_error_message(data) {
+            Some(message) => OpenAiError::StreamError(message),
+            None => OpenAiError::Json(not_a_chunk),
+        }),
+    })
+}
+
+/// Extracts the message of an `{"error": …}` payload sent inside a stream.
+///
+/// * `data` - the payload of one SSE `data:` line.
+///
+/// Returns `None` when `data` is not such an error object. The error may be
+/// an object with a `message` (the OpenAI form) or a plain string.
+fn stream_error_message(data: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let error = value.get("error")?;
+    let message = error
+        .get("message")
+        .and_then(|m| m.as_str())
+        .or_else(|| error.as_str());
+    Some(match message {
+        Some(text) => text.to_string(),
+        None => error.to_string(),
+    })
 }
 
 /// Turns a raw SSE byte stream into parsed [`StreamChunk`]s.
@@ -470,9 +505,14 @@ pub struct StreamOutcome {
     pub finish_reason: Option<String>,
 }
 
+/// Prefix of a reasoning chunk handed to `on_chunk`; the same marker the
+/// Ollama and native paths use, so callers split the stream one way.
+const THINK_PREFIX: &str = "__THINK__:";
+
 /// Drains a chat stream, forwarding each non-empty text delta to `on_chunk`
-/// and aggregating tool-call fragments. Returns the first stream error
-/// instead of a partial answer.
+/// and aggregating tool-call fragments. Reasoning deltas are forwarded with
+/// [`THINK_PREFIX`] (newlines escaped as `\n`) and are not part of the
+/// returned text. Returns the first stream error instead of a partial answer.
 pub async fn collect_stream<S>(
     mut stream: S,
     on_chunk: &mut (dyn FnMut(String) + Send),
@@ -487,6 +527,12 @@ where
     while let Some(item) = stream.next().await {
         let chunk = item?;
         for choice in chunk.choices {
+            let reasoning = choice.delta.reasoning_content.or(choice.delta.reasoning);
+            if let Some(thought) = reasoning
+                && !thought.is_empty()
+            {
+                on_chunk(format!("{THINK_PREFIX}{}", thought.replace('\n', "\\n")));
+            }
             if let Some(delta) = choice.delta.content
                 && !delta.is_empty()
             {
@@ -1053,6 +1099,54 @@ mod tests {
         let v = p.embed(&model("emb"), "text".into()).await.unwrap();
         assert_eq!(v, vec![0.5, -1.0, 2.0]);
         m.assert_async().await;
+    }
+
+    /// Builds one SSE `data:` line whose delta holds `field: text`.
+    fn delta_line(field: &str, text: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "id": "x", "model": "m",
+                "choices": [{ "index": 0, "delta": { field: text }, "finish_reason": null }]
+            })
+        )
+    }
+
+    /// Reasoning deltas, under either field name, are forwarded as
+    /// `__THINK__:` chunks and kept out of the answer.
+    #[tokio::test]
+    async fn reasoning_deltas_are_forwarded_as_think_chunks() {
+        let body = format!(
+            "{}{}{}data: {}\n\ndata: [DONE]\n\n",
+            delta_line("reasoning_content", "first\nthought"),
+            delta_line("reasoning", "second"),
+            content_line("answer"),
+            serde_json::json!({"id":"x","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+        );
+        let stream = Box::pin(sse_chunks(futures::stream::iter(vec![
+            Ok::<_, OpenAiError>(body.into_bytes()),
+        ])));
+
+        let mut seen = Vec::new();
+        let outcome = collect_stream(stream, &mut |c| seen.push(c)).await.unwrap();
+
+        assert_eq!(outcome.text, "answer");
+        assert_eq!(seen, vec!["__THINK__:first\\nthought", "__THINK__:second", "answer"]);
+    }
+
+    /// An error object sent inside a stream is reported with the server's
+    /// own message, in both forms servers use.
+    #[test]
+    fn stream_error_objects_carry_the_server_message() {
+        let mut buf = SseLineBuffer::default();
+        let items = buf.push(
+            b"data: {\"error\":{\"message\":\"model overloaded\",\"type\":\"server_error\"}}\n\
+              data: {\"error\":\"out of memory\"}\n\
+              data: {\"unexpected\":true}\n",
+        );
+        assert!(matches!(&items[0], Err(OpenAiError::StreamError(m)) if m == "model overloaded"), "{:?}", items[0]);
+        assert!(matches!(&items[1], Err(OpenAiError::StreamError(m)) if m == "out of memory"), "{:?}", items[1]);
+        assert!(matches!(&items[2], Err(OpenAiError::Json(_))), "{:?}", items[2]);
     }
 
     /// Streaming forwards each delta and returns the full text.

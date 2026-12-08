@@ -11,11 +11,12 @@
 - **Memory Backends**: Pluggable storage for chat history (in-memory, MySQL, SQLite).
 - **Infrastructure**: Reproducible development environments using Nix flake and direnv.
 - **Testing Framework**: Comprehensive unit and integration tests for all components.
-- **Multi-Provider Chat**: Native (llama.cpp), Ollama, Mistral and Anthropic are all available in the same build and process (no feature excludes another).
-- **Live Provider Harness**: `scripts/test-providers.sh` runs one contract against all four real backends (see `TESTING.md`).
+- **Multi-Provider Chat**: Native (llama.cpp), Ollama, Mistral, Anthropic and OpenAI-compatible servers are all available in the same build and process (no feature excludes another).
+- **Live Provider Harness**: `scripts/test-providers.sh` runs one contract against all five real backends (see `TESTING.md`).
 - **Per-Provider Admission and Rate Limiting**: every `Query` call passes through its own supplier's gate (bounded waiting room, interactive-before-batch priority, concurrency cap, optional token-bucket rate limit), so a backlog on one supplier never delays another. Native is the only supplier with a one-at-a-time limit (one local model). See [`features/Operation Queueing System.md`](./features/Operation%20Queueing%20System.md).
-- **Retry on Throttling**: Mistral and Anthropic retry 429/503/529 with exponential backoff, jitter and `Retry-After` (`RetryPolicy`).
-- **Same Behaviour on Every Supplier**: system prompt first, tools, streaming and history replay work the same through `Query` for Native, Ollama, Mistral and Anthropic.
+- **Retry on Throttling**: Mistral, Anthropic and OpenAI retry 429/503/529 with exponential backoff, jitter and `Retry-After` (`RetryPolicy`).
+- **Same Behaviour on Every Supplier**: system prompt first, tools, streaming and history replay work the same through `Query` for Native, Ollama, Mistral, Anthropic and OpenAI.
+- **OpenAI-Compatible Servers**: `LLM::OpenAi(base_url, api_key, model)` (feature `openai`) talks to any server with an OpenAI `/v1` API (llama.cpp `llama-server`, vLLM, Ollama's `/v1`, the OpenAI API). The key is optional. Reasoning (`reasoning_content` / `reasoning`) is streamed as `__THINK__:` chunks, as for Ollama and Native.
 
 ### Planned Enhancements
 Feature specifications are maintained in the [`features/`](./features) directory, covering:

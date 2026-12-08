@@ -13,6 +13,10 @@
 //! | `ERH_TEST_MISTRAL_MODEL` | Mistral | default `mistral-small-latest` |
 //! | `ANTHROPIC_API_KEY` | Anthropic | API key |
 //! | `ERH_TEST_ANTHROPIC_MODEL` | Anthropic | default `claude-haiku-4-5` |
+//! | `ERH_TEST_OPENAI_URL` | OpenAI | API root with version, e.g. `http://100.97.45.94:11434/v1` |
+//! | `ERH_TEST_OPENAI_MODEL` | OpenAI | e.g. `qwen3.5:4b` |
+//! | `ERH_TEST_OPENAI_EMBED_MODEL` | OpenAI | optional, enables the embed test |
+//! | `OPENAI_API_KEY` | OpenAI | optional; local servers need none |
 //! | `ERH_TEST_REQUIRE_ALL` | all | Missing configuration FAILS instead of skipping |
 //! | `ERH_TEST_OFFLINE` | cloud | Skip tests that need internet but no key |
 
@@ -21,22 +25,25 @@ use std::sync::{Arc, OnceLock};
 use erh_llm::native::model_cache::ModelCache;
 use erh_llm::{ChatMessage, HistoryConfig, LlmProvider, ModelConfig, MyLlamaCppConfig, Query, LLM};
 
-/// The four supported backends.
+/// The five supported backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Native,
     Ollama,
     Mistral,
     Anthropic,
+    /// Any server speaking the OpenAI wire format.
+    OpenAi,
 }
 
 impl Backend {
     /// Every backend, in a stable order.
-    pub const ALL: [Backend; 4] = [
+    pub const ALL: [Backend; 5] = [
         Backend::Native,
         Backend::Ollama,
         Backend::Mistral,
         Backend::Anthropic,
+        Backend::OpenAi,
     ];
 
     /// Lower-case display name.
@@ -46,6 +53,7 @@ impl Backend {
             Backend::Ollama => "ollama",
             Backend::Mistral => "mistral",
             Backend::Anthropic => "anthropic",
+            Backend::OpenAi => "openai",
         }
     }
 }
@@ -107,6 +115,11 @@ pub fn anthropic_model() -> String {
     env("ERH_TEST_ANTHROPIC_MODEL").unwrap_or_else(|| "claude-haiku-4-5".into())
 }
 
+/// Optional API key for the OpenAI-compatible server.
+pub fn openai_key() -> Option<String> {
+    env("OPENAI_API_KEY")
+}
+
 /// Builds the live target for `backend`, or `None` when it is not configured.
 pub fn target(backend: Backend) -> Option<Target> {
     match backend {
@@ -140,6 +153,15 @@ pub fn target(backend: Backend) -> Option<Target> {
             Some(Target {
                 backend,
                 llm: LLM::Anthropic(key, model(&anthropic_model())),
+                tools: true,
+            })
+        }
+        Backend::OpenAi => {
+            let url = env("ERH_TEST_OPENAI_URL")?;
+            let name = env("ERH_TEST_OPENAI_MODEL")?;
+            Some(Target {
+                backend,
+                llm: LLM::OpenAi(url, openai_key(), model(&name)),
                 tools: true,
             })
         }
@@ -200,8 +222,30 @@ pub fn visible(chunks: &[String]) -> String {
 
 // ── LlmProvider helpers (hide the `tools`-feature-dependent argument) ────────
 
+/// The request options a provider-level test sends for model `m`.
+///
+/// The default is the provider's own default options. The OpenAI-compatible
+/// provider sends the model's temperature (0 in this harness) instead: at its
+/// default temperature a small thinking model served over `/v1` now and then
+/// leaves the answer in its reasoning and returns empty content.
+pub trait HarnessOptions: LlmProvider {
+    /// Options for one request to model `m`.
+    fn harness_options(_m: &ModelConfig) -> Self::Options {
+        Self::Options::default()
+    }
+}
+
+impl HarnessOptions for erh_llm::OllamaProvider {}
+impl HarnessOptions for erh_llm::MistralProvider {}
+impl HarnessOptions for erh_llm::AnthropicProvider {}
+impl HarnessOptions for erh_llm::OpenAiProvider {
+    fn harness_options(m: &ModelConfig) -> Self::Options {
+        erh_llm::OpenAiOptions::for_model(m)
+    }
+}
+
 /// `LlmProvider::chat` with no history and no components.
-pub async fn p_chat<P: LlmProvider>(
+pub async fn p_chat<P: HarnessOptions>(
     p: &P,
     m: &ModelConfig,
     history: Vec<ChatMessage>,
@@ -210,7 +254,7 @@ pub async fn p_chat<P: LlmProvider>(
     p.chat(
         m,
         history,
-        P::Options::default(),
+        P::harness_options(m),
         text.to_string(),
         #[cfg(feature = "tools")]
         None,
@@ -219,7 +263,7 @@ pub async fn p_chat<P: LlmProvider>(
 }
 
 /// `LlmProvider::chat_with_system` with no components.
-pub async fn p_chat_sys<P: LlmProvider>(
+pub async fn p_chat_sys<P: HarnessOptions>(
     p: &P,
     m: &ModelConfig,
     history: Vec<ChatMessage>,
@@ -229,7 +273,7 @@ pub async fn p_chat_sys<P: LlmProvider>(
     p.chat_with_system(
         m,
         history,
-        P::Options::default(),
+        P::harness_options(m),
         system.to_string(),
         text.to_string(),
         #[cfg(feature = "tools")]
@@ -239,7 +283,7 @@ pub async fn p_chat_sys<P: LlmProvider>(
 }
 
 /// `LlmProvider::stream_chat_with_system`; returns `(full_text, chunks)`.
-pub async fn p_stream<P: LlmProvider>(
+pub async fn p_stream<P: HarnessOptions>(
     p: &P,
     m: &ModelConfig,
     system: &str,
@@ -250,7 +294,7 @@ pub async fn p_stream<P: LlmProvider>(
         .stream_chat_with_system(
             m,
             Vec::new(),
-            P::Options::default(),
+            P::harness_options(m),
             system.to_string(),
             text.to_string(),
             &mut |c: String| chunks.push(c),

@@ -27,7 +27,14 @@ Fixed in the same round and therefore not listed:
   `classify_query` writing its exchange into the chat history;
 - `UserPrompt::Model` being ignored by `send_raw`;
 - `Query::get_history` and `Query::set_chat_feedback` panicking for
-  `HistoryConfig::None` and `HistoryConfig::Unknown`.
+  `HistoryConfig::None` and `HistoryConfig::Unknown`;
+- OpenAI missing from the live harness (`tests/providers`,
+  `tests/interference`, `scripts/test-providers.sh`);
+- OpenAI ignoring `delta.reasoning_content` / `delta.reasoning` (now streamed
+  as `__THINK__:` chunks), and an `{"error": …}` object inside a stream
+  surfacing as a JSON error (now `OpenAiError::StreamError` with the server's
+  message);
+- OpenAI not being mentioned in `README.md`, `TESTING.md` or the crate docs.
 
 Removed in the same round: the `queue` module (`QueueManager`, `QueryRouter`,
 `RateLimitedQueue`, `NativeQueue`, `LlmQueryOperation`). Nothing used it;
@@ -127,12 +134,14 @@ items went with it.
 
 ## Providers
 
-- **Confirmed** – OpenAI is missing from the live harness (`tests/providers`,
-  `tests/interference`, `scripts/test-providers.sh`). It was only checked with
-  a throw-away smoke test against Ollama's `/v1` endpoint.
-- **Confirmed** – OpenAI: `delta.reasoning_content` is ignored, and an
-  `{"error": …}` object inside a stream surfaces as a JSON error
-  ("missing field `choices`").
+- **Confirmed** – OpenAI: a non-streaming answer whose `content` is empty is
+  returned as `Ok("")`. Seen live against Ollama's `/v1` with qwen3.5:4b when
+  no temperature is sent (2 of 6 calls): `finish_reason` is `stop` and the
+  answer is only in `message.reasoning`. With temperature 0 it did not happen
+  (3 of 3). `Query` always sends the model's temperature; the harness now does
+  the same for the provider-level OpenAI tests.
+- **Open question** – Whether the OpenAI provider should report empty content
+  as an error, or fall back to the reasoning text.
 - **Confirmed** – Anthropic: `registry_to_tool_defs` uses `ToolDef::simple`
   (one `input` string per tool) and `temperature` is never sent.
 - **Confirmed** – Ollama: `MAX_HISTORY_TURNS = 5` applies to Ollama only, and
@@ -142,8 +151,6 @@ items went with it.
 
 - **Confirmed** – `README.md` refers to an `examples/` directory that does not
   exist.
-- **Confirmed** – OpenAI is not mentioned in `README.md`, `TESTING.md` or the
-  crate docs in `src/lib.rs`.
 - **Confirmed** – Doc comments that no longer match the code: "Returns an
   empty string on send failure" and "empty vector" (an `Err` is returned), and
   `LLM::Dummy` (documented as panicking, returns `ConfigError`).
@@ -166,3 +173,7 @@ items went with it.
 - **MySQL** – writing the row id back in `store`, and `set_feedback`, are
   compiled but have not been run against a server.
 - **MSSQL** – not run against a server.
+- **OpenAI** – live-tested only against Ollama's `/v1` endpoint (qwen3.5:4b,
+  nomic-embed-text), without an API key. Not run against OpenAI's own
+  service, `llama-server` or vLLM. The in-stream error path is unit-tested
+  only.

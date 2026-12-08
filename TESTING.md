@@ -18,9 +18,9 @@ This document provides instructions for testing the `erh_llm` project, including
 
 ---
 
-## Provider Harness (Native, Ollama, Mistral, Anthropic)
+## Provider Harness (Native, Ollama, Mistral, Anthropic, OpenAI)
 
-`tests/providers/` is a **live** regression harness: nothing is mocked, every test talks to the real backend. It runs one contract through `Query` (what Ullabella uses) for all four backends, the `LlmProvider` trait contract for Ollama/Mistral/Anthropic, typed-failure tests, and a coexistence test that guards against any backend being compiled out by another (all four must exist in one build and run in one process).
+`tests/providers/` is a **live** regression harness: nothing is mocked, every test talks to the real backend. It runs one contract through `Query` (what Ullabella uses) for all five backends, the `LlmProvider` trait contract for Ollama/Mistral/Anthropic/OpenAI, typed-failure tests, and a coexistence test that guards against any backend being compiled out by another (all five must exist in one build and run in one process).
 
 Run it with `scripts/test-providers.sh` (extra args go to `cargo test`, e.g. `scripts/test-providers.sh ollama`). The script sources `~/.config/erh/test-providers.env` (override with `ERH_TEST_ENV_FILE`):
 
@@ -34,20 +34,25 @@ ERH_TEST_NATIVE_MODEL=/path/to/chat-model.gguf
 ERH_TEST_NATIVE_TOOLS=1                         # if that model can call tools
 ERH_TEST_MISTRAL_MODEL=mistral-small-latest     # optional
 ERH_TEST_ANTHROPIC_MODEL=claude-haiku-4-5       # optional
+ERH_TEST_OPENAI_URL=http://100.97.45.94:11434/v1   # any OpenAI-compatible /v1
+ERH_TEST_OPENAI_MODEL=qwen3.5:4b
+ERH_TEST_OPENAI_EMBED_MODEL=nomic-embed-text    # optional
+OPENAI_API_KEY=...                              # optional, only if the server wants one
 ```
 
 * A backend with no configuration is **skipped** (a `SKIPPED:` line is printed; use `-- --nocapture` to see it). Set `ERH_TEST_REQUIRE_ALL=1` (CI / pre-release) to make a missing backend **fail** instead.
 * `ERH_TEST_OFFLINE=1` skips the two tests that need internet but no key (bad-key 401 checks).
 * Tests are named `query_suite::<scenario>::<backend>`, `provider_suite::<backend>::<scenario>`, so `cargo test --test providers anthropic` runs one backend.
+* The `provider_suite` tests send the provider's default options, except for OpenAI, where the model's temperature (0) is sent: at the default temperature a thinking model behind Ollama's `/v1` (qwen3.5:4b) sometimes returned empty `content` with the answer only in its reasoning.
 * Assertions are deliberately lenient (answer *contains* a word, temperature 0) because real models are non-deterministic; a failure that reproduces is a real regression.
-* The harness needs the opt-in `anthropic` and `mistral` features, and `native` (on by default through `intel-arc`). `scripts/test-providers.sh` passes the opt-in ones and runs both binaries; a bare `cargo test`, or a build without `native`, skips them (`required-features`). Without a feature, the matching `LLM::Anthropic` / `LLM::MistralAI` returns a `ConfigError` saying so.
+* The harness needs the opt-in `anthropic`, `mistral` and `openai` features, and `native` (on by default through `intel-arc`). `scripts/test-providers.sh` passes the opt-in ones and runs both binaries; a bare `cargo test`, or a build without `native`, skips them (`required-features`). Without a feature, the matching `LLM::Anthropic` / `LLM::MistralAI` / `LLM::OpenAi` returns a `ConfigError` saying so.
 
 ### Rate limits, retries and queues
 
 Full description: [`features/Operation Queueing System.md`](features/Operation%20Queueing%20System.md). In short:
 
-* **Every `Query` call goes through its own supplier's gate** (`erh_llm::gate`): bounded waiting room (`QueueFull`), wait timeout (`TimeoutError`), interactive-before-batch priority, a concurrency cap and an optional token-bucket rate limit. Gates share nothing. Defaults: Native one turn at a time; Ollama 2; Mistral and Anthropic 8; no rate limit anywhere (set `requests_per_minute` with `install_provider_gate` to match your plan).
-* **Mistral and Anthropic retry throttling inside the provider** (`RetryPolicy`): 429/503/529, 3 retries, 1 s doubling to 30 s with jitter, honouring `Retry-After`. Auth errors are never retried. `with_retry(RetryPolicy::none())` disables it.
+* **Every `Query` call goes through its own supplier's gate** (`erh_llm::gate`): bounded waiting room (`QueueFull`), wait timeout (`TimeoutError`), interactive-before-batch priority, a concurrency cap and an optional token-bucket rate limit. Gates share nothing. Defaults: Native one turn at a time; Ollama 2; Mistral, Anthropic and OpenAI 8; no rate limit anywhere (set `requests_per_minute` with `install_provider_gate` to match your plan).
+* **Mistral, Anthropic and OpenAI retry throttling inside the provider** (`RetryPolicy`): 429/503/529, 3 retries, 1 s doubling to 30 s with jitter, honouring `Retry-After`. Auth errors are never retried. `with_retry(RetryPolicy::none())` disables it.
 * `ERH_TEST_BURST=<n>` (e.g. `15`) enables `cloud_burst_is_absorbed_and_isolated`, which fires `n` concurrent requests at each cloud provider (real API calls) and checks they all succeed while Ollama is unaffected.
 
 ### No-interference tests (`tests/interference/`)
@@ -64,7 +69,7 @@ A second binary proves one supplier never affects another. Suppliers share proce
 | `saturating_one_providers_gate_affects_only_that_provider` | 2 backends | For each configured backend in turn: fill its gate completely; its own `Query` calls get `QueueFull` at once, every other backend keeps answering, and it recovers when drained |
 | `interleaved_reuse_keeps_answers_correct` | 2 backends | Reused `Query` objects interleaved across suppliers keep answering correctly |
 
-Run just this binary: `cargo test --features anthropic,mistral --test interference -- --test-threads=1`.
+Run just this binary: `cargo test --features anthropic,mistral,openai --test interference -- --test-threads=1`.
 
 ---
 

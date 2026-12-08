@@ -1,4 +1,4 @@
-//! All four backends must be usable in ONE build and ONE process.
+//! All five backends must be usable in ONE build and ONE process.
 //!
 //! Regression guard for the old design where `native` compiled Ollama out
 //! (`LLM::Ollama`, `OllamaProvider` and the Ollama embedding provider were
@@ -6,7 +6,7 @@
 
 use erh_llm::{
     AnthropicConfig, AnthropicProvider, MistralConfig, MistralProvider, MyLlamaCppConfig,
-    OllamaConfig, OllamaProvider, LLM,
+    OllamaConfig, OllamaProvider, OpenAiProvider, LLM,
 };
 
 use crate::common::*;
@@ -14,12 +14,13 @@ use crate::common::*;
 /// Compile-time and construction guard: every backend type exists side by side.
 /// Needs no configuration, so it always runs.
 #[test]
-fn all_four_backends_exist_in_one_build() {
+fn all_five_backends_exist_in_one_build() {
     let all = [
         LLM::Native(MyLlamaCppConfig::new("/tmp/none.gguf")),
         LLM::Ollama("http://localhost".into(), 11434, model("m")),
         LLM::MistralAI("key".into(), model("m")),
         LLM::Anthropic("key".into(), model("m")),
+        LLM::OpenAi("http://localhost/v1".into(), None, model("m")),
     ];
     for (i, a) in all.iter().enumerate() {
         for (j, b) in all.iter().enumerate() {
@@ -30,6 +31,7 @@ fn all_four_backends_exist_in_one_build() {
     let _ = OllamaProvider::new(OllamaConfig::default());
     let _ = MistralProvider::new(MistralConfig::new("key".into()));
     let _ = AnthropicProvider::new(AnthropicConfig::new("key".into()));
+    let _ = OpenAiProvider::with_base_url("http://localhost/v1", None);
 }
 
 /// `base_url` in the provider configs is honoured (it used to be ignored).
