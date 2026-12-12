@@ -49,8 +49,8 @@ async fn test_model_cache_release() {
     let mut guard = cache.inner.lock().await;
     let dummy_model = Arc::new(NativeModel {
         config: MyLlamaCppConfig::new("/dummy/path"),
-        inner: unsafe { std::mem::zeroed() },
-        generation_lock: std::sync::Mutex::new(()),
+        inner: std::sync::Arc::new(unsafe { std::mem::zeroed() }),
+        generation_lock: std::sync::Mutex::new(()), kv_context: std::sync::Mutex::new(None),
         last_stats: std::sync::Mutex::new(None),
         think_prefill: false,
     });
@@ -93,8 +93,8 @@ fn test_cache_arc_sharing() {
 
     let mock_model = Arc::new(NativeModel {
         config: MyLlamaCppConfig::new("/test/path"),
-        inner: unsafe { std::mem::zeroed() },
-        generation_lock: std::sync::Mutex::new(()),
+        inner: std::sync::Arc::new(unsafe { std::mem::zeroed() }),
+        generation_lock: std::sync::Mutex::new(()), kv_context: std::sync::Mutex::new(None),
         last_stats: std::sync::Mutex::new(None),
         think_prefill: false,
     });

@@ -107,6 +107,50 @@ pub(crate) fn template_prefills_think(template: &str) -> bool {
         || template.contains("<|im_start|>assistant\\n' + '<think>\\n")
 }
 
+/// How many leading tokens of `prompt` can be taken from a KV cache holding `cached`.
+///
+/// # Arguments
+/// * `cached` – tokens currently in the KV cache, in position order.
+/// * `prompt` – the prompt about to be evaluated.
+///
+/// # Returns
+/// The length of the common prefix, capped at `prompt.len() - 1`: the last prompt
+/// token is always evaluated again because sampling needs its logits.
+pub(crate) fn reusable_prefix_len<T: PartialEq>(cached: &[T], prompt: &[T]) -> usize {
+    cached
+        .iter()
+        .zip(prompt)
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(prompt.len().saturating_sub(1))
+}
+
+#[cfg(test)]
+mod reusable_prefix_tests {
+    use super::reusable_prefix_len;
+
+    /// A follow-up prompt that extends the cached one reuses all of the cached tokens.
+    #[test]
+    fn extended_prompt_reuses_the_cache() {
+        assert_eq!(reusable_prefix_len(&[1, 2, 3], &[1, 2, 3, 4, 5]), 3);
+    }
+
+    /// Reuse stops at the first token that differs.
+    #[test]
+    fn stops_at_the_first_difference() {
+        assert_eq!(reusable_prefix_len(&[1, 2, 9, 4], &[1, 2, 3, 4]), 2);
+        assert_eq!(reusable_prefix_len(&[9], &[1, 2]), 0);
+    }
+
+    /// An identical or shorter prompt still evaluates its last token.
+    #[test]
+    fn last_prompt_token_is_always_evaluated() {
+        assert_eq!(reusable_prefix_len(&[1, 2, 3], &[1, 2, 3]), 2);
+        assert_eq!(reusable_prefix_len(&[1, 2, 3], &[1, 2]), 1);
+        assert_eq!(reusable_prefix_len::<i32>(&[], &[]), 0);
+    }
+}
+
 /// Effective sampling settings for one generation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ResolvedSampling {
@@ -368,6 +412,9 @@ pub struct LlamaCppConfig {
 pub struct GenerationStats {
     /// Prompt length in tokens as tokenized for llama.cpp.
     pub prompt_tokens: u32,
+    /// How many of the prompt tokens were already in the KV cache from the previous
+    /// generation and did not have to be evaluated again.
+    pub reused_prompt_tokens: u32,
     /// Tokens generated (including any forced `</think>` close).
     pub generated_tokens: u32,
     /// Time spent evaluating the prompt (prefill) before the first token.
@@ -564,6 +611,26 @@ impl LlamaCppConfig {
     }
 }
 
+/// A llama.cpp context kept between generations, together with the tokens its KV
+/// cache currently holds for sequence 0.
+///
+/// Keeping it lets the next generation evaluate only the part of its prompt that
+/// differs from the previous one (see `NativeModel::generate_in_context`).
+pub(crate) struct CachedContext {
+    /// The context. Declared first so it is dropped before `_model`.
+    ctx: llama_cpp_2::context::LlamaContext<'static>,
+    /// Tokens in the KV cache, in position order.
+    tokens: Vec<llama_cpp_2::token::LlamaToken>,
+    /// Keeps the model that `ctx` borrows alive for as long as the context exists.
+    _model: std::sync::Arc<llama_cpp_2::model::LlamaModel>,
+}
+
+// SAFETY: a llama.cpp context is not tied to the thread that created it; it only
+// must not be used from two threads at once. `CachedContext` is reached solely
+// through `NativeModel::kv_context` and is taken out of that slot for the whole
+// generation, which itself runs under `generation_lock`.
+unsafe impl Send for CachedContext {}
+
 /// A loaded local language model ready for inference.
 ///
 /// # Native back-end
@@ -581,18 +648,22 @@ pub struct NativeModel {
     pub config: LlamaCppConfig,
 
     /// The underlying llama.cpp model handle (only present with the `native` feature).
+    ///
+    /// Shared, so the kept context (which borrows the model) can hold it alive.
     #[cfg(feature = "native")]
-    pub inner: llama_cpp_2::model::LlamaModel,
+    pub inner: std::sync::Arc<llama_cpp_2::model::LlamaModel>,
 
     /// Serializes generation calls on this model.
     ///
-    /// Each call to `generate_raw` allocates a brand-new KV-cache context sized
-    /// by `config.context_size`, **in addition to** the model weights already
-    /// resident in GPU memory. Without this lock, concurrent requests would each
-    /// allocate their own KV cache simultaneously, stacking VRAM usage on top of
-    /// the (often fully GPU-offloaded) model weights and risking an out-of-memory
-    /// failure that depends on request timing rather than a fixed capacity limit.
+    /// The model has a single kept context ([`Self::kv_context`]); generations take
+    /// turns using it, so VRAM use is one KV cache on top of the model weights no
+    /// matter how many requests arrive at once.
     pub(crate) generation_lock: std::sync::Mutex<()>,
+
+    /// The llama.cpp context kept between generations, with the tokens its KV cache
+    /// holds. Created on the first generation and freed with the model. `None` before
+    /// that, while a generation is using it, and after a failed generation.
+    pub(crate) kv_context: std::sync::Mutex<Option<CachedContext>>,
 
     /// Statistics of the last completed generation; written while the generation
     /// lock is held, read via [`NativeModel::last_stats`].
@@ -646,8 +717,9 @@ impl NativeModel {
         );
         Ok(NativeModel {
             config,
-            inner,
+            inner: std::sync::Arc::new(inner),
             generation_lock: std::sync::Mutex::new(()),
+            kv_context: std::sync::Mutex::new(None),
             last_stats: std::sync::Mutex::new(None),
             think_prefill,
         })
@@ -1125,21 +1197,19 @@ impl NativeModel {
     /// Decodes the think closing tag into the context, ending the reasoning
     /// block and letting the model continue with the answer.
     ///
-    /// Called by the generation loops when [`ThinkBudget`] reports the
+    /// Called by the generation loop when [`ThinkBudget`] reports the
     /// reasoning budget as exhausted. The tag's tokens are fed like any other
-    /// batch and `n_cur` is advanced accordingly, so later tokens continue at
+    /// batch and recorded in `cached.tokens`, so later tokens continue at
     /// the right KV-cache position. The caller is responsible for appending
     /// the tag to its output string (and streaming it in streaming mode).
     ///
     /// # Arguments
-    /// * `ctx`    – the active llama.cpp context.
-    /// * `batch` – the reusable batch (cleared before adding).
-    /// * `n_cur` – current KV position; advanced by the number of tag tokens.
+    /// * `cached` – the active context and the tokens its KV cache holds.
+    /// * `batch`  – the reusable batch (cleared before adding).
     fn force_think_close(
         &self,
-        ctx: &mut llama_cpp_2::context::LlamaContext,
+        cached: &mut CachedContext,
         batch: &mut llama_cpp_2::llama_batch::LlamaBatch,
-        n_cur: &mut i32,
     ) -> Result<()> {
         #[cfg(feature = "reasoning")]
         {
@@ -1150,15 +1220,16 @@ impl NativeModel {
                     llama_cpp_2::model::AddBos::Never,
                 )
                 .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            let pos = cached.tokens.len();
             batch.clear();
             for (i, token) in close_tokens.iter().enumerate() {
                 batch
-                    .add(*token, *n_cur + i as i32, &[0], i + 1 == close_tokens.len())
+                    .add(*token, (pos + i) as i32, &[0], i + 1 == close_tokens.len())
                     .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             }
-            ctx.decode(batch)
+            cached.ctx.decode(batch)
                 .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            *n_cur += close_tokens.len() as i32;
+            cached.tokens.extend_from_slice(&close_tokens);
         }
         Ok(())
     }
@@ -1212,22 +1283,16 @@ impl NativeModel {
     fn generate_core(
         &self,
         messages: &[ChatMessage],
-        mut on_token: Option<&mut dyn FnMut(String)>,
+        on_token: Option<&mut dyn FnMut(String)>,
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
     ) -> Result<String> {
-        use encoding_rs::UTF_8;
-
-        // Serialize generation: each call below allocates a fresh KV-cache
-        // context sized by `config.context_size`, on top of the model weights
-        // already resident in GPU memory. Running two of these concurrently
-        // would stack two KV caches in VRAM at once, which is a common cause
-        // of intermittent, timing-dependent out-of-memory failures on GPUs
-        // with limited headroom. Recovers from lock poisoning (e.g. a panic
-        // during a previous generation) rather than bricking the model.
+        // Serialize generation: the model has one kept context (see `kv_context`),
+        // so only one generation can run at a time. Recovers from lock poisoning
+        // (e.g. a panic during a previous generation) rather than bricking the model.
         let _generation_guard = self
             .generation_lock
             .lock()
@@ -1252,10 +1317,106 @@ impl NativeModel {
         let prefilled_think = prompt.ends_with(THINK_PREFILL)
             && generation_prefix(reasoning_hint, self.think_prefill) == THINK_PREFILL;
 
-        let ctx_params = self.build_context_params();
+        // The context (and its KV cache) is kept between generations. It is taken out of
+        // its slot while in use, so a panic or a llama.cpp failure mid-generation simply
+        // leaves the slot empty and the next call starts from a fresh context.
+        let kept = self.kv_context.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let mut cached = match kept {
+            Some(cached) => cached,
+            None => self.new_cached_context()?,
+        };
+        let result = self.generate_in_context(
+            &mut cached,
+            &tokens,
+            prefilled_think,
+            on_token,
+            max_think_tokens,
+            max_new,
+            stop,
+            sampling,
+        );
+        // A cancelled generation stops between decode calls, so `cached.tokens` still
+        // matches the KV cache. Any other error may have left a half-decoded batch behind:
+        // the context is dropped rather than reused.
+        if matches!(result, Ok(_) | Err(ErhLlmError::Cancelled)) {
+            *self.kv_context.lock().unwrap_or_else(|p| p.into_inner()) = Some(cached);
+        }
+        result
+    }
+
+    /// Creates the context that is kept between generations.
+    ///
+    /// # Errors
+    /// [`ErhLlmError::NativeError`] when llama.cpp cannot allocate the context.
+    fn new_cached_context(&self) -> Result<CachedContext> {
+        let model = std::sync::Arc::clone(&self.inner);
         let backend = get_global_backend()?;
-        let mut ctx = self.inner.new_context(backend, ctx_params)
+        let ctx = model
+            .new_context(backend, self.build_context_params())
             .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+        // SAFETY: the context borrows the `LlamaModel` behind `model`. That allocation
+        // has a stable address and is kept alive by the `Arc` stored next to the context
+        // in `CachedContext`, whose field order drops the context first.
+        let ctx: llama_cpp_2::context::LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
+        Ok(CachedContext { ctx, tokens: Vec::new(), _model: model })
+    }
+
+    /// Evaluates `tokens` in the kept context and generates the reply.
+    ///
+    /// Only the part of the prompt that differs from what the KV cache already holds is
+    /// evaluated: the cache is cut back to the longest common token prefix and the rest
+    /// of the prompt is decoded from there. In a tool loop or a follow-up turn that is
+    /// the new messages only, not the system prompt and history again.
+    ///
+    /// # Arguments
+    /// * `cached`           – the kept context; its token list is updated with every decode.
+    /// * `tokens`           – the full prompt.
+    /// * `prefilled_think`  – true when the prompt ends in an open think block.
+    /// * `on_token`         – receives every generated piece (streaming) or `None`.
+    /// * `max_think_tokens` – reasoning budget (`0` = unlimited).
+    /// * `max_new`          – cap on generated tokens.
+    /// * `stop`             – stop flag polled between prefill chunks and tokens.
+    /// * `sampling`         – per-call sampling overrides.
+    ///
+    /// # Returns
+    /// The raw generated text.
+    ///
+    /// # Errors
+    /// [`ErhLlmError::Cancelled`] or llama.cpp failures.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_in_context(
+        &self,
+        cached: &mut CachedContext,
+        tokens: &[llama_cpp_2::token::LlamaToken],
+        prefilled_think: bool,
+        mut on_token: Option<&mut dyn FnMut(String)>,
+        max_think_tokens: u32,
+        max_new: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
+    ) -> Result<String> {
+        use encoding_rs::UTF_8;
+
+        let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
+        let prefill_start = std::time::Instant::now();
+        let total = tokens.len();
+
+        // Reuse the KV cache up to the first token that differs. The last prompt token is
+        // always decoded again, because sampling needs its logits.
+        let mut reused = reusable_prefix_len(&cached.tokens, tokens);
+        if reused < cached.tokens.len() {
+            // Partial removal is refused by some model types; start over from an empty cache.
+            let cut = cached
+                .ctx
+                .clear_kv_cache_seq(Some(0), Some(reused as u32), None)
+                .unwrap_or(false);
+            if !cut {
+                cached.ctx.clear_kv_cache();
+                reused = 0;
+            }
+            cached.tokens.truncate(reused);
+        }
+        log::debug!("Prompt of {total} tokens: {reused} reused from the KV cache");
 
         // llama.cpp asserts n_tokens_all <= cparams.n_batch inside a single
         // decode() call -- it's a hard per-call limit, not just a perf knob.
@@ -1263,30 +1424,27 @@ impl NativeModel {
         // calls, filling the KV cache incrementally. Only the very last token
         // overall needs logits computed (`is_last`), since sampling only reads
         // from the final position once the whole prompt is in the cache.
-        let prefill_start = std::time::Instant::now();
         let n_batch = self.config.n_batch.max(1) as usize;
         let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(n_batch, 1);
-        let total = tokens.len();
-        let mut pos: i32 = 0;
-        for chunk in tokens.chunks(n_batch) {
+        for chunk in tokens[reused..].chunks(n_batch) {
             // Long prompts prefill for seconds: honour cancellation between chunks.
             if stopped() {
                 return Err(ErhLlmError::Cancelled);
             }
+            let pos = cached.tokens.len();
             batch.clear();
             for (i, token) in chunk.iter().enumerate() {
-                let is_last = pos as usize + i == total - 1;
-                batch.add(*token, pos + i as i32, &[0], is_last)
+                let is_last = pos + i == total - 1;
+                batch.add(*token, (pos + i) as i32, &[0], is_last)
                     .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
             }
-            ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            pos += chunk.len() as i32;
+            cached.ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            cached.tokens.extend_from_slice(chunk);
         }
 
         let prefill = prefill_start.elapsed();
         let decode_start = std::time::Instant::now();
         let mut generated = String::new();
-        let mut n_cur = tokens.len() as i32;
         let mut sampler = self.build_sampler(sampling);
 
         // Think budget: force-closes a looping reasoning block so it cannot
@@ -1319,7 +1477,7 @@ impl NativeModel {
             }
 
             // `sample` applies the whole chain and records the token for the penalties.
-            let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+            let token = sampler.sample(&cached.ctx, batch.n_tokens() - 1);
 
             // Any end-of-generation token ends the turn (`<|im_end|>`, `<|endoftext|>`, ...).
             if self.inner.is_eog_token(token) {
@@ -1336,10 +1494,10 @@ impl NativeModel {
             }
 
             batch.clear();
-            batch.add(token, n_cur, &[0], true)
+            batch.add(token, cached.tokens.len() as i32, &[0], true)
                 .map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
-            n_cur += 1;
+            cached.ctx.decode(&mut batch).map_err(|e| ErhLlmError::NativeError(e.to_string()))?;
+            cached.tokens.push(token);
 
             // Reasoning budget: once the model has spent `max_think_tokens`
             // tokens inside think blocks, inject `</think>` and continue with the
@@ -1349,7 +1507,7 @@ impl NativeModel {
             // the context does.
             #[cfg(feature = "reasoning")]
             if think_budget.push(&token_str) {
-                self.force_think_close(&mut ctx, &mut batch, &mut n_cur)?;
+                self.force_think_close(cached, &mut batch)?;
                 let close = crate::native::reasoning::THINK_CLOSE;
                 generated.push_str(close);
                 if let Some(cb) = on_token.as_mut() {
@@ -1357,14 +1515,15 @@ impl NativeModel {
                 }
             }
 
-            if n_cur >= max_new as i32 + tokens.len() as i32 {
+            if cached.tokens.len() >= total + max_new as usize {
                 break;
             }
         }
 
         *self.last_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(GenerationStats {
-            prompt_tokens: tokens.len() as u32,
-            generated_tokens: (n_cur - tokens.len() as i32).max(0) as u32,
+            prompt_tokens: total as u32,
+            reused_prompt_tokens: reused as u32,
+            generated_tokens: cached.tokens.len().saturating_sub(total) as u32,
             prefill,
             decode: decode_start.elapsed(),
         });
