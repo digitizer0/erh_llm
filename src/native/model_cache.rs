@@ -16,13 +16,15 @@ const RELEASE_POLL: Duration = Duration::from_millis(50);
 ///
 /// Concurrent misses for the same key wait for one load instead of each loading
 /// its own copy (a second copy of a GGUF model does not fit next to the first on
-/// a 12 GB card). Entries expire `ttl` after their last use and are dropped only
-/// when no caller holds the value any more.
+/// a 12 GB card). A load runs in its own task: it finishes and is cached even when
+/// the caller that started it goes away, so an abandoned request cannot lead to a
+/// second load running next to the first. Entries expire `ttl` after their last use
+/// and are dropped only when no caller holds the value any more.
 pub struct TtlCache<T> {
     /// Cached values with their expiry instant.
     pub inner: Arc<Mutex<HashMap<String, (Arc<T>, Instant)>>>,
     /// Per-key load locks: held while a value for that key is being loaded.
-    loading: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    loading: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 /// Cache of loaded native models, keyed by model path.
@@ -37,7 +39,7 @@ impl<T: Send + Sync + 'static> Default for TtlCache<T> {
 impl<T: Send + Sync + 'static> TtlCache<T> {
     /// Create a new, empty cache.
     pub fn new() -> Self {
-        Self { inner: Arc::new(Mutex::new(HashMap::new())), loading: Mutex::new(HashMap::new()) }
+        Self { inner: Arc::new(Mutex::new(HashMap::new())), loading: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// Returns the cached value for `key`, extending its expiry, if present and valid.
@@ -69,8 +71,8 @@ impl<T: Send + Sync + 'static> TtlCache<T> {
     /// Whatever `loader` returns.
     pub async fn get_or_load<F, Fut>(&self, key: &str, ttl: Duration, loader: F) -> Result<Arc<T>>
     where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<T>>,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
     {
         self.get_or_reload(key, ttl, |_| true, loader).await
     }
@@ -88,7 +90,9 @@ impl<T: Send + Sync + 'static> TtlCache<T> {
     /// * `loader` – produces the value on a miss or after a stale value was dropped.
     ///
     /// # Errors
-    /// Whatever `loader` returns.
+    /// Whatever `loader` returns, or [`ErhLlmError::Unknown`] when the load task panicked.
+    ///
+    /// [`ErhLlmError::Unknown`]: crate::errors::ErhLlmError::Unknown
     pub async fn get_or_reload<V, F, Fut>(
         &self,
         key: &str,
@@ -97,14 +101,43 @@ impl<T: Send + Sync + 'static> TtlCache<T> {
         loader: F,
     ) -> Result<Arc<T>>
     where
-        V: Fn(&T) -> bool,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<T>>,
+        V: Fn(&T) -> bool + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
     {
         if let Some(v) = self.hit(key, ttl, &valid).await {
             return Ok(v);
         }
 
+        // The load runs detached from this caller. If the caller is dropped (request
+        // timeout, client gone) the load still completes, keeps the key locked until
+        // then and caches its result, so the next request waits for it instead of
+        // starting a second load while the first is still filling VRAM.
+        let shared = Self { inner: self.inner.clone(), loading: self.loading.clone() };
+        let load = shared.load(key.to_string(), ttl, valid, loader);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => runtime
+                .spawn(load)
+                .await
+                .map_err(|e| crate::errors::ErhLlmError::Unknown(format!("load task failed: {e}")))?,
+            Err(_) => load.await,
+        }
+    }
+
+    /// The miss path of [`Self::get_or_reload`]: loads the value under the key's lock.
+    ///
+    /// # Arguments
+    /// As for [`Self::get_or_reload`]; `self` is a handle sharing the cache's state.
+    ///
+    /// # Errors
+    /// Whatever `loader` returns.
+    async fn load<V, F, Fut>(self, key: String, ttl: Duration, valid: V, loader: F) -> Result<Arc<T>>
+    where
+        V: Fn(&T) -> bool,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let key = key.as_str();
         let key_lock = {
             let mut loading = self.loading.lock().await;
             loading.entry(key.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
@@ -291,6 +324,33 @@ mod single_flight_tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&new, &again));
+    }
+
+    /// A load whose caller went away still finishes and is cached; the next caller
+    /// gets that value instead of starting a second load.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoned_load_completes_and_is_reused() {
+        let cache = TtlCache::<u32>::new();
+        let ttl = Duration::from_secs(60);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let slow = |loads: Arc<AtomicUsize>| {
+            move || async move {
+                loads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(7)
+            }
+        };
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(30),
+            cache.get_or_load("m", ttl, slow(loads.clone())),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the first caller must give up mid-load");
+
+        let v = cache.get_or_load("m", ttl, slow(loads.clone())).await.unwrap();
+        assert_eq!(*v, 7);
+        assert_eq!(loads.load(Ordering::SeqCst), 1, "the abandoned load must be reused");
     }
 
     /// An idle entry nobody holds is evicted after its TTL; a used one is kept.
