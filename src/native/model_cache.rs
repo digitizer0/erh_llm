@@ -20,11 +20,19 @@ const RELEASE_POLL: Duration = Duration::from_millis(50);
 /// the caller that started it goes away, so an abandoned request cannot lead to a
 /// second load running next to the first. Entries expire `ttl` after their last use
 /// and are dropped only when no caller holds the value any more.
+///
+/// With [`TtlCache::with_max_entries`] the cache also bounds how many values exist at
+/// once: before a new one is loaded, the idle value closest to expiry is dropped.
 pub struct TtlCache<T> {
     /// Cached values with their expiry instant.
     pub inner: Arc<Mutex<HashMap<String, (Arc<T>, Instant)>>>,
     /// Per-key load locks: held while a value for that key is being loaded.
     loading: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Most values held at once; `0` means no limit.
+    max_entries: usize,
+    /// Held from making room until the new value is cached, so that loads for
+    /// different keys cannot each count the same free slot. Unused without a limit.
+    capacity: Arc<Mutex<()>>,
 }
 
 /// Cache of loaded native models, keyed by model path.
@@ -39,7 +47,67 @@ impl<T: Send + Sync + 'static> Default for TtlCache<T> {
 impl<T: Send + Sync + 'static> TtlCache<T> {
     /// Create a new, empty cache.
     pub fn new() -> Self {
-        Self { inner: Arc::new(Mutex::new(HashMap::new())), loading: Arc::new(Mutex::new(HashMap::new())) }
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            loading: Arc::new(Mutex::new(HashMap::new())),
+            max_entries: 0,
+            capacity: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Limits how many values the cache holds at once.
+    ///
+    /// When a load would exceed the limit, idle values (held by no caller) are dropped
+    /// first, the one closest to expiry going first, even if their TTL has not run out.
+    /// If every value is in use the load waits until one is released, so a caller that
+    /// holds one value while requesting another can wait forever at a limit of `1`.
+    ///
+    /// For models this bounds VRAM use: with a limit of `1`, switching model unloads
+    /// the previous one before the next is loaded.
+    ///
+    /// # Arguments
+    /// * `max` – most values held at once; `0` (the default) means no limit.
+    pub fn with_max_entries(mut self, max: usize) -> Self {
+        self.max_entries = max;
+        self
+    }
+
+    /// Drops idle values until there is room for one more, waiting for a value to be
+    /// released when all of them are in use.
+    ///
+    /// Only called with a limit set and the `capacity` lock held.
+    async fn make_room(&self) {
+        let mut warned = false;
+        loop {
+            {
+                let mut guard = self.inner.lock().await;
+                if guard.len() < self.max_entries {
+                    return;
+                }
+                // Only the cache itself holds an idle value. Checked under the map
+                // lock, which `hit` needs to hand out another reference.
+                let idle = guard
+                    .iter()
+                    .filter(|(_, (value, _))| Arc::strong_count(value) == 1)
+                    .min_by_key(|(_, (_, expiry))| *expiry)
+                    .map(|(key, _)| key.clone());
+                if let Some(key) = idle {
+                    log::info!("Cache limit of {} reached: unloading idle {key:?}", self.max_entries);
+                    let evicted = guard.remove(&key);
+                    drop(guard);
+                    drop(evicted);
+                    continue;
+                }
+            }
+            if !warned {
+                log::warn!(
+                    "Cache limit of {} reached and every entry is in use: waiting for one to be released",
+                    self.max_entries
+                );
+                warned = true;
+            }
+            sleep(RELEASE_POLL).await;
+        }
     }
 
     /// Returns the cached value for `key`, extending its expiry, if present and valid.
@@ -113,7 +181,12 @@ impl<T: Send + Sync + 'static> TtlCache<T> {
         // timeout, client gone) the load still completes, keeps the key locked until
         // then and caches its result, so the next request waits for it instead of
         // starting a second load while the first is still filling VRAM.
-        let shared = Self { inner: self.inner.clone(), loading: self.loading.clone() };
+        let shared = Self {
+            inner: self.inner.clone(),
+            loading: self.loading.clone(),
+            max_entries: self.max_entries,
+            capacity: self.capacity.clone(),
+        };
         let load = shared.load(key.to_string(), ttl, valid, loader);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => runtime
@@ -159,6 +232,16 @@ impl<T: Send + Sync + 'static> TtlCache<T> {
                 sleep(RELEASE_POLL).await;
             }
         }
+
+        // With a limit, make room first and keep other keys' loads out until this
+        // value is cached.
+        let _capacity = if self.max_entries > 0 {
+            let held = self.capacity.lock().await;
+            self.make_room().await;
+            Some(held)
+        } else {
+            None
+        };
 
         let value = Arc::new(loader().await?);
         self.inner.lock().await.insert(key.to_string(), (value.clone(), Instant::now() + ttl));
@@ -351,6 +434,42 @@ mod single_flight_tests {
         let v = cache.get_or_load("m", ttl, slow(loads.clone())).await.unwrap();
         assert_eq!(*v, 7);
         assert_eq!(loads.load(Ordering::SeqCst), 1, "the abandoned load must be reused");
+    }
+
+    /// At the limit, the idle value closest to expiry makes way for a new one.
+    #[tokio::test]
+    async fn limit_evicts_the_idle_value_closest_to_expiry() {
+        let cache = TtlCache::<u32>::new().with_max_entries(2);
+        drop(cache.get_or_load("soon", Duration::from_secs(60), || async { Ok(1) }).await.unwrap());
+        drop(cache.get_or_load("later", Duration::from_secs(600), || async { Ok(2) }).await.unwrap());
+        drop(cache.get_or_load("new", Duration::from_secs(60), || async { Ok(3) }).await.unwrap());
+        let guard = cache.inner.lock().await;
+        assert_eq!(guard.len(), 2);
+        assert!(!guard.contains_key("soon"));
+        assert!(guard.contains_key("later") && guard.contains_key("new"));
+    }
+
+    /// A value in use is never dropped for the limit: the new load waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn limit_waits_for_a_value_in_use() {
+        let cache = Arc::new(TtlCache::<u32>::new().with_max_entries(1));
+        let ttl = Duration::from_secs(60);
+        let held = cache.get_or_load("a", ttl, || async { Ok(1) }).await.unwrap();
+
+        let loading = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.get_or_load("b", ttl, || async { Ok(2) }).await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!loading.is_finished(), "the load must wait while the only slot is in use");
+        assert!(cache.inner.lock().await.contains_key("a"));
+
+        drop(held);
+        let b = tokio::time::timeout(Duration::from_secs(5), loading).await.unwrap().unwrap();
+        assert_eq!(*b, 2);
+        let guard = cache.inner.lock().await;
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key("b"));
     }
 
     /// An idle entry nobody holds is evicted after its TTL; a used one is kept.

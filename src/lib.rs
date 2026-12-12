@@ -425,6 +425,11 @@ impl Query {
     /// Construct a single `Arc<ModelCache>` once at application startup and
     /// pass it to every `Query` via this method so all requests share the
     /// same cached, already-loaded model.
+    ///
+    /// To bound VRAM use when several models are in play, build the shared cache
+    /// with a limit, e.g. `ModelCache::new().with_max_entries(1)`: an idle model is
+    /// then unloaded before another one is loaded, instead of both staying in
+    /// memory until the first one's TTL runs out.
     #[cfg(feature="native")]
     pub fn with_model_cache(mut self, cache: Arc<crate::native::model_cache::ModelCache>) -> Self {
         self.model_cache = Some(cache);
