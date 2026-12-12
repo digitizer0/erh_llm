@@ -8,6 +8,10 @@ use crate::native::{MyLlamaCppConfig, NativeModel};
 /// Default time-to-live for cached models: 5 minutes (matching ollama's default)
 pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 
+/// How often a load that replaces a stale value re-checks whether the old value
+/// has been released by its last user.
+const RELEASE_POLL: Duration = Duration::from_millis(50);
+
 /// A small async TTL cache with single-flight loading.
 ///
 /// Concurrent misses for the same key wait for one load instead of each loading
@@ -36,17 +40,20 @@ impl<T: Send + Sync + 'static> TtlCache<T> {
         Self { inner: Arc::new(Mutex::new(HashMap::new())), loading: Mutex::new(HashMap::new()) }
     }
 
-    /// Returns the cached value for `key`, extending its expiry, if present.
+    /// Returns the cached value for `key`, extending its expiry, if present and valid.
     ///
     /// # Arguments
-    /// * `key` – cache key.
-    /// * `ttl` – new time-to-live counted from now.
-    async fn hit(&self, key: &str, ttl: Duration) -> Option<Arc<T>> {
+    /// * `key`   – cache key.
+    /// * `ttl`   – new time-to-live counted from now.
+    /// * `valid` – whether the cached value still fits the caller's request.
+    async fn hit(&self, key: &str, ttl: Duration, valid: &impl Fn(&T) -> bool) -> Option<Arc<T>> {
         let mut guard = self.inner.lock().await;
-        guard.get_mut(key).map(|(value, expiry)| {
-            *expiry = Instant::now() + ttl;
-            value.clone()
-        })
+        let (value, expiry) = guard.get_mut(key)?;
+        if !valid(value) {
+            return None;
+        }
+        *expiry = Instant::now() + ttl;
+        Some(value.clone())
     }
 
     /// Returns the cached value for `key` or loads it exactly once.
@@ -65,7 +72,36 @@ impl<T: Send + Sync + 'static> TtlCache<T> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        if let Some(v) = self.hit(key, ttl).await {
+        self.get_or_reload(key, ttl, |_| true, loader).await
+    }
+
+    /// Like [`Self::get_or_load`], but a cached value that `valid` rejects is replaced.
+    ///
+    /// The stale value is removed from the cache first and the loader only runs once
+    /// its last user has released it, so the old and the new value never exist side by
+    /// side (two copies of a model do not fit in VRAM).
+    ///
+    /// # Arguments
+    /// * `key`    – cache key.
+    /// * `ttl`    – time-to-live after the last use.
+    /// * `valid`  – whether a cached value still fits this request.
+    /// * `loader` – produces the value on a miss or after a stale value was dropped.
+    ///
+    /// # Errors
+    /// Whatever `loader` returns.
+    pub async fn get_or_reload<V, F, Fut>(
+        &self,
+        key: &str,
+        ttl: Duration,
+        valid: V,
+        loader: F,
+    ) -> Result<Arc<T>>
+    where
+        V: Fn(&T) -> bool,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        if let Some(v) = self.hit(key, ttl, &valid).await {
             return Ok(v);
         }
 
@@ -76,8 +112,19 @@ impl<T: Send + Sync + 'static> TtlCache<T> {
         let _loading = key_lock.lock().await;
 
         // Another caller may have finished loading while we waited for the key lock.
-        if let Some(v) = self.hit(key, ttl).await {
+        if let Some(v) = self.hit(key, ttl, &valid).await {
             return Ok(v);
+        }
+
+        // Still cached means it was rejected as stale: drop it and wait until nobody
+        // uses it any more before loading its replacement.
+        let stale = self.inner.lock().await.remove(key).map(|(value, _)| value);
+        if let Some(stale) = stale {
+            let released = Arc::downgrade(&stale);
+            drop(stale);
+            while released.strong_count() > 0 {
+                sleep(RELEASE_POLL).await;
+            }
         }
 
         let value = Arc::new(loader().await?);
@@ -134,6 +181,10 @@ impl ModelCache {
     /// Returns an `Arc<NativeModel>` the caller can clone to extend lifetime beyond `ttl`.
     /// If `ttl` is `None`, `DEFAULT_TTL` is used. Concurrent calls for the same key load
     /// the model once.
+    ///
+    /// A cached model that was loaded with different load-time settings (see
+    /// [`MyLlamaCppConfig::same_load_settings`]) is unloaded and loaded again with
+    /// `config`, once any generation still running on it has finished.
     pub async fn load_and_hold(
         &self,
         key: impl Into<String>,
@@ -142,7 +193,18 @@ impl ModelCache {
     ) -> Result<Arc<NativeModel>> {
         let key = key.into();
         let ttl = ttl.unwrap_or(DEFAULT_TTL);
-        self.get_or_load(&key, ttl, || async move {
+        let wanted = config.clone();
+        let fits = move |model: &NativeModel| {
+            let same = model.config.same_load_settings(&wanted);
+            if !same {
+                log::info!(
+                    "Reloading {:?}: load-time settings changed since it was cached",
+                    wanted.model_path
+                );
+            }
+            same
+        };
+        self.get_or_reload(&key, ttl, fits, || async move {
             // The loader is synchronous and slow: keep it off the runtime workers.
             task::spawn_blocking(move || NativeModel::load(config))
                 .await
@@ -202,6 +264,33 @@ mod single_flight_tests {
         assert!(r.is_err());
         let v = cache.get_or_load("m", Duration::from_secs(60), || async { Ok(3) }).await.unwrap();
         assert_eq!(*v, 3);
+    }
+
+    /// A value the caller rejects is replaced, but only after its last user let go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_value_is_replaced_after_release() {
+        let cache = Arc::new(TtlCache::<u32>::new());
+        let ttl = Duration::from_secs(60);
+        let old = cache.get_or_load("m", ttl, || async { Ok(1) }).await.unwrap();
+
+        let reloading = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache.get_or_reload("m", ttl, |v| *v == 2, || async { Ok(2) }).await.unwrap()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!reloading.is_finished(), "the reload must wait for the old value's user");
+
+        drop(old);
+        let new = tokio::time::timeout(Duration::from_secs(5), reloading).await.unwrap().unwrap();
+        assert_eq!(*new, 2);
+        // A matching request now hits the replacement without loading.
+        let again = cache
+            .get_or_reload("m", ttl, |v| *v == 2, || async { Ok(3) })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&new, &again));
     }
 
     /// An idle entry nobody holds is evicted after its TTL; a used one is kept.

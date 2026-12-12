@@ -212,6 +212,16 @@ mod sampling_override_tests {
         assert!(!o.is_empty());
     }
 
+    /// Load-time settings decide whether a cached model can be reused; sampling does not.
+    #[test]
+    fn load_settings_ignore_sampling() {
+        let cfg = LlamaCppConfig::new("/m.gguf");
+        assert!(cfg.same_load_settings(&cfg.clone().with_temperature(0.1).with_seed(Some(1))));
+        assert!(!cfg.same_load_settings(&cfg.clone().with_n_gpu_layers(0)));
+        assert!(!cfg.same_load_settings(&LlamaCppConfig { context_size: 8192, ..cfg.clone() }));
+        assert!(!cfg.same_load_settings(&LlamaCppConfig::new("/other.gguf")));
+    }
+
     /// A request cap may only lower `max_new_tokens`; zero and absent keep the config value.
     #[test]
     fn max_new_override_only_lowers() {
@@ -504,6 +514,29 @@ impl Default for LlamaCppConfig {
 }
 
 impl LlamaCppConfig {
+    /// Whether `other` would load the same model and context as this config.
+    ///
+    /// Compares the settings that are fixed once a model is loaded: the file, GPU
+    /// offload, and everything the llama.cpp context is created from. Sampling,
+    /// token limits and reasoning are applied per generation and do not count.
+    ///
+    /// # Arguments
+    /// * `other` – the config to compare with.
+    ///
+    /// # Returns
+    /// `true` when a model loaded with `self` can serve a request made with `other`
+    /// without being reloaded.
+    pub fn same_load_settings(&self, other: &Self) -> bool {
+        self.model_path == other.model_path
+            && self.n_gpu_layers == other.n_gpu_layers
+            && self.context_size == other.context_size
+            && self.n_threads == other.n_threads
+            && self.n_batch == other.n_batch
+            && self.offload_kqv == other.offload_kqv
+            && self.kv_type_k == other.kv_type_k
+            && self.kv_type_v == other.kv_type_v
+    }
+
     /// Create a config pointing at `model_path` with all other settings at defaults.
     pub fn new(model_path: impl Into<PathBuf>) -> Self {
         LlamaCppConfig {
