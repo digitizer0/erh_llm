@@ -71,13 +71,50 @@ pub fn is_backend_initialized() -> bool {
 
 /// State shared with the llama.cpp log callback (called from C).
 struct LogRouterState {
-    /// Level of the last non-CONT line; CONT fragments are emitted at this level.
-    last_level: Option<llama_cpp_sys_2::ggml_log_level>,
+    /// Level of the line being assembled; `GGML_LOG_LEVEL_CONT` fragments continue it.
+    level: llama_cpp_sys_2::ggml_log_level,
+    /// Text of the line received so far, up to its terminating newline.
+    line: String,
 }
 
-static LOG_ROUTER: Mutex<Option<LogRouterState>> = Mutex::new(None);
+static LOG_ROUTER: Mutex<LogRouterState> = Mutex::new(LogRouterState {
+    level: llama_cpp_sys_2::GGML_LOG_LEVEL_DEBUG,
+    line: String::new(),
+});
 
-/// Maps a llama.cpp log line to the `log` crate.
+/// The `log` crate level a llama.cpp level is reported at.
+fn log_level(level: llama_cpp_sys_2::ggml_log_level) -> log::Level {
+    match level {
+        llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR => log::Level::Error,
+        llama_cpp_sys_2::GGML_LOG_LEVEL_WARN => log::Level::Warn,
+        llama_cpp_sys_2::GGML_LOG_LEVEL_INFO => log::Level::Info,
+        // NONE has no log-crate equivalent; treat DEBUG and anything else as debug.
+        _ => log::Level::Debug,
+    }
+}
+
+/// Appends `text` to the line being assembled and takes out every completed line.
+///
+/// # Arguments
+/// * `line` – the unfinished line so far; left holding what follows the last newline.
+/// * `text` – the newly received fragment.
+///
+/// # Returns
+/// The completed lines without their line endings; blank lines are skipped.
+fn take_lines(line: &mut String, text: &str) -> Vec<String> {
+    line.push_str(text);
+    let mut done = Vec::new();
+    while let Some(end) = line.find('\n') {
+        let finished: String = line.drain(..=end).collect();
+        let finished = finished.trim_end();
+        if !finished.is_empty() {
+            done.push(finished.to_string());
+        }
+    }
+    done
+}
+
+/// Maps llama.cpp log output to the `log` crate, one record per line.
 ///
 /// llama.cpp's default callback prints everything (including DEBUG) straight to
 /// stderr, bypassing Rust logging; per-context traces like
@@ -85,55 +122,42 @@ static LOG_ROUTER: Mutex<Option<LogRouterState>> = Mutex::new(None);
 /// `log` crate (target `llama_cpp`) makes standard level filtering apply: DEBUG
 /// lines vanish at the default INFO level, INFO model-load banners stay visible.
 ///
-/// `GGML_LOG_LEVEL_CONT` fragments continue the previous line and are emitted
-/// at that line's level.
+/// llama.cpp sends text in pieces: a message carries its own trailing newline, and
+/// `GGML_LOG_LEVEL_CONT` fragments (progress dots, list items) continue the line
+/// started by the previous message. Pieces are collected until the newline and
+/// logged as one record, at the level of the message that started the line.
 unsafe extern "C" fn routed_log_callback(
     level: llama_cpp_sys_2::ggml_log_level,
     text: *const std::os::raw::c_char,
     _user_data: *mut std::os::raw::c_void,
 ) {
-    let text = text_str(text);
-
-    let emit_at = if level == llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
-        LOG_ROUTER
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(|s| s.last_level))
-    } else {
-        Some(level)
-    };
-
-    if let Some(at) = emit_at {
-        match at {
-            llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR => log::error!(target: "llama_cpp", "{}", text),
-            llama_cpp_sys_2::GGML_LOG_LEVEL_WARN => log::warn!(target: "llama_cpp", "{}", text),
-            llama_cpp_sys_2::GGML_LOG_LEVEL_INFO => log::info!(target: "llama_cpp", "{}", text),
-            // NONE has no log-crate equivalent; treat DEBUG and anything else as debug.
-            _ => log::debug!(target: "llama_cpp", "{}", text),
-        };
-    }
-
-    if level != llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
-        if let Ok(mut guard) = LOG_ROUTER.lock() {
-            if let Some(state) = guard.as_mut() {
-                state.last_level = Some(level);
-            }
-        }
-    }
-}
-
-/// Extracts the log text from the C string pointer, or a fallback.
-///
-/// # Arguments
-/// * `text` - Pointer to the C-string log line from llama.cpp.
-///
-/// # Returns
-/// The log line as a Rust `String`, or `"<invalid log text>"` if the pointer is null.
-unsafe fn text_str(text: *const std::os::raw::c_char) -> String {
     if text.is_null() {
-        return "<invalid log text>".to_string();
+        return;
     }
-    std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()
+    // SAFETY: llama.cpp passes a NUL-terminated string that stays valid for this call.
+    let text = unsafe { std::ffi::CStr::from_ptr(text) };
+
+    // A panic must not unwind into llama.cpp's C++ frames.
+    let _ = std::panic::catch_unwind(|| {
+        let mut state = LOG_ROUTER.lock().unwrap_or_else(|p| p.into_inner());
+        if level != llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
+            // A new message: whatever the previous one left unterminated is a line too.
+            let unfinished = std::mem::take(&mut state.line);
+            let unfinished = unfinished.trim_end();
+            if !unfinished.is_empty() {
+                log::log!(target: "llama_cpp", log_level(state.level), "{unfinished}");
+            }
+            state.level = level;
+        }
+        let at = log_level(state.level);
+        // Filtered-out lines (llama.cpp's DEBUG chatter) are not even copied.
+        if !log::log_enabled!(target: "llama_cpp", at) {
+            return;
+        }
+        for line in take_lines(&mut state.line, &text.to_string_lossy()) {
+            log::log!(target: "llama_cpp", at, "{line}");
+        }
+    });
 }
 
 /// Routes llama.cpp log output into the `log` crate (target `llama_cpp`) so that
@@ -146,14 +170,16 @@ unsafe fn text_str(text: *const std::os::raw::c_char) -> String {
 /// re-install the router after something else replaced the callback.
 ///
 /// # Returns
-/// `Ok(())` on success, or `ErhLlmError::NativeError` if the router state mutex
-/// is poisoned.
+/// Always `Ok(())`; the `Result` is kept for callers written against earlier versions.
 pub fn route_native_logs() -> Result<(), ErhLlmError> {
-    let mut guard = LOG_ROUTER
-        .lock()
-        .map_err(|e| ErhLlmError::NativeError(format!("log router mutex poisoned: {e}")))?;
-    *guard = Some(LogRouterState { last_level: None });
+    {
+        let mut state = LOG_ROUTER.lock().unwrap_or_else(|p| p.into_inner());
+        state.line.clear();
+        state.level = llama_cpp_sys_2::GGML_LOG_LEVEL_DEBUG;
+    }
 
+    // SAFETY: the callback is a plain function that lives for the whole program and
+    // takes no user data.
     unsafe {
         llama_cpp_sys_2::llama_log_set(
             Some(routed_log_callback),
@@ -186,6 +212,26 @@ mod tests {
         let ptr1 = backend1.unwrap() as *const _;
         let ptr2 = backend2.unwrap() as *const _;
         assert_eq!(ptr1, ptr2);
+    }
+
+    /// Fragments are joined into whole lines; line endings and blank lines are dropped.
+    #[test]
+    fn fragments_become_whole_lines() {
+        let mut line = String::new();
+        assert!(take_lines(&mut line, "load_tensors: ").is_empty());
+        assert!(take_lines(&mut line, "..").is_empty());
+        assert_eq!(take_lines(&mut line, ".\n"), vec!["load_tensors: ..."]);
+        assert_eq!(take_lines(&mut line, "one\r\n\ntwo\nthr"), vec!["one", "two"]);
+        assert_eq!(line, "thr");
+    }
+
+    /// llama.cpp levels map to the matching `log` levels; unknown ones to debug.
+    #[test]
+    fn levels_are_mapped() {
+        assert_eq!(log_level(llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR), log::Level::Error);
+        assert_eq!(log_level(llama_cpp_sys_2::GGML_LOG_LEVEL_WARN), log::Level::Warn);
+        assert_eq!(log_level(llama_cpp_sys_2::GGML_LOG_LEVEL_INFO), log::Level::Info);
+        assert_eq!(log_level(llama_cpp_sys_2::GGML_LOG_LEVEL_NONE), log::Level::Debug);
     }
 
     #[test]
