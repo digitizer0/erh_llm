@@ -25,6 +25,7 @@ use crate::ComponentRegistry;
 pub const MAX_TOOL_ROUNDS: usize = 10;
 
 const TOOL_CALL_OPEN: &str = "<tool_call>";
+const TOOL_CALL_CLOSE: &str = "</tool_call>";
 
 /// Tool result sent back to the model when its tool call could not be parsed.
 #[cfg(feature = "tools")]
@@ -37,15 +38,28 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// Hides `<tool_call>` markup from a token stream that is forwarded to a client.
 ///
 /// Wrap the output of [`ThinkStreamFilter`]: reasoning chunks (prefixed with
-/// [`THINK_PREFIX`]) pass through unchanged, answer text passes through until the first
-/// `<tool_call>`, after which everything is dropped. A tail that could still grow into the
-/// tag is held back until the next chunk or [`ToolCallStreamFilter::finish`].
+/// [`THINK_PREFIX`]) pass through unchanged, answer text passes through, and everything
+/// from a `<tool_call>` to its `</tool_call>` (or to the end, if it is never closed) is
+/// dropped. The forwarded answer text therefore adds up to the `content` that
+/// `parse_tool_calls` leaves in the final message, including text after a call.
+///
+/// A tail that could still grow into a tag, and trailing whitespace (which the final
+/// message trims), are held back until more text arrives or [`ToolCallStreamFilter::finish`].
 #[derive(Debug, Default)]
 pub struct ToolCallStreamFilter {
-    /// Answer text received but not yet emitted (may end in a partial tag).
+    /// Text received but not yet emitted or dropped (may end in a partial tag).
     pending: String,
-    /// True once a `<tool_call>` has been seen; all further answer text is dropped.
-    suppressed: bool,
+    /// True while inside a `<tool_call>` block; its text is dropped.
+    in_call: bool,
+    /// Whitespace that preceded the current tool call; shown only if answer text
+    /// follows the call.
+    held_before_call: String,
+}
+
+/// Length of the longest tail of `text` that is a proper prefix of the ASCII `tag`.
+fn partial_tag_len(text: &str, tag: &str) -> usize {
+    let max = (tag.len() - 1).min(text.len());
+    (1..=max).rev().find(|&k| text.ends_with(&tag[..k])).unwrap_or(0)
 }
 
 impl ToolCallStreamFilter {
@@ -65,44 +79,70 @@ impl ToolCallStreamFilter {
             emit(chunk);
             return;
         }
-        if self.suppressed {
-            return;
-        }
         self.pending.push_str(&chunk);
-        if let Some(pos) = self.pending.find(TOOL_CALL_OPEN) {
-            let before = self.pending[..pos].trim_end().to_string();
-            self.pending.clear();
-            self.suppressed = true;
-            if !before.is_empty() {
-                emit(before);
+        loop {
+            if self.in_call {
+                match self.pending.find(TOOL_CALL_CLOSE) {
+                    Some(pos) => {
+                        self.pending.drain(..pos + TOOL_CALL_CLOSE.len());
+                        self.pending.insert_str(0, &std::mem::take(&mut self.held_before_call));
+                        self.in_call = false;
+                    }
+                    None => {
+                        // Drop the call's text; keep only what may become the closing tag.
+                        let hold = partial_tag_len(&self.pending, TOOL_CALL_CLOSE);
+                        self.pending.drain(..self.pending.len() - hold);
+                        return;
+                    }
+                }
+            } else {
+                match self.pending.find(TOOL_CALL_OPEN) {
+                    Some(pos) => {
+                        // Whitespace before the call stays held: it is only shown if
+                        // more answer text follows the call.
+                        let keep = self.pending[..pos].trim_end().len();
+                        let ready: String = self.pending.drain(..keep).collect();
+                        self.held_before_call = self.pending.drain(..pos - keep).collect();
+                        self.pending.drain(..TOOL_CALL_OPEN.len());
+                        self.in_call = true;
+                        if !ready.is_empty() {
+                            emit(ready);
+                        }
+                    }
+                    None => {
+                        let hold = partial_tag_len(&self.pending, TOOL_CALL_OPEN);
+                        // Trailing whitespace is held too: it may be the blank line
+                        // before a tool call or the end of the answer.
+                        let keep = self.pending[..self.pending.len() - hold].trim_end().len();
+                        let ready: String = self.pending.drain(..keep).collect();
+                        if !ready.is_empty() {
+                            emit(ready);
+                        }
+                        return;
+                    }
+                }
             }
+        }
+    }
+
+    /// Flushes held-back text once generation ended; a dangling partial tag is plain
+    /// text, trailing whitespace is dropped and an unclosed tool call stays hidden.
+    pub fn finish(&mut self, emit: &mut dyn FnMut(String)) {
+        let rest = std::mem::take(&mut self.pending);
+        let rest = rest.trim_end();
+        if !self.in_call && !rest.is_empty() {
+            emit(rest.to_string());
+        }
+    }
+
+    /// Emits any pending answer text before a reasoning chunk; text inside a tool call
+    /// stays pending so its closing tag is still recognised.
+    fn flush(&mut self, emit: &mut dyn FnMut(String)) {
+        if self.in_call {
             return;
         }
-
-        // Hold back the longest tail that could still become `<tool_call>` (ASCII tag).
-        let max_hold = (TOOL_CALL_OPEN.len() - 1).min(self.pending.len());
-        let hold = (1..=max_hold)
-            .rev()
-            .find(|&k| self.pending.ends_with(&TOOL_CALL_OPEN[..k]))
-            .unwrap_or(0);
-        // Trailing whitespace is held too: it may be the blank line before a tool call.
-        let split = self.pending[..self.pending.len() - hold].trim_end().len();
-        let ready = self.pending[..split].to_string();
-        self.pending = self.pending[split..].to_string();
-        if !ready.is_empty() {
-            emit(ready);
-        }
-    }
-
-    /// Flushes held-back text once generation ended; a dangling partial tag is plain text.
-    pub fn finish(&mut self, emit: &mut dyn FnMut(String)) {
-        self.flush(emit);
-    }
-
-    /// Emits any pending text unless a tool call is being suppressed.
-    fn flush(&mut self, emit: &mut dyn FnMut(String)) {
         let rest = std::mem::take(&mut self.pending);
-        if !self.suppressed && !rest.is_empty() {
+        if !rest.is_empty() {
             emit(rest);
         }
     }
@@ -495,6 +535,37 @@ mod tests {
     #[test]
     fn dangling_partial_tag_is_flushed() {
         assert_eq!(run(&["a <tool"]).concat(), "a <tool");
+    }
+
+    /// Text after a closed tool call is forwarded, as it is kept in the final message.
+    #[test]
+    fn text_after_a_call_is_forwarded() {
+        let out = run(&["Before\n\n<tool_call>\n<function=a>\n</function>\n</tool", "_call>\n\nAfter\n"]);
+        assert_eq!(out.concat(), "Before\n\n\n\nAfter");
+    }
+
+    /// For any chunking, the forwarded text equals the content `parse_tool_calls` keeps.
+    #[cfg(feature = "tools")]
+    #[test]
+    fn stream_matches_the_parsed_content() {
+        let raws = [
+            "Before\n\n<tool_call>\n<function=a>\n</function>\n</tool_call>\n\nAfter\n",
+            "A <tool_call>\n<function=a>\n</function>\n</tool_call> B <tool_call>{\"name\":\"b\"}</tool_call> C",
+            "Lead.\n<tool_call>\n<function=ping>\n",
+            "no calls here <tool and </tool_call> stray  ",
+            "<tool_call>\n<function=a>\n</function>\n</tool_call>",
+        ];
+        for raw in raws {
+            let (content, _) = crate::native::tool::parse_tool_calls(raw, &[]);
+            for size in 1..=raw.len() {
+                let chunks: Vec<&str> = raw
+                    .as_bytes()
+                    .chunks(size)
+                    .map(|c| std::str::from_utf8(c).unwrap())
+                    .collect();
+                assert_eq!(run(&chunks).concat().trim_start(), content, "raw {raw:?}, chunk size {size}");
+            }
+        }
     }
 
     /// Reasoning chunks pass through even after a tool call started.
