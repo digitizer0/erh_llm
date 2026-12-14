@@ -6,7 +6,7 @@ use crate::errors::{ErhLlmError, Result};
 use super::backend::get_global_backend;
 
 #[cfg(feature = "tools")]
-use super::tool::{Tool, parse_tool_calls, render_tool_calls, render_tools_block};
+use super::tool::{Tool, parse_tool_calls_counting, render_tool_calls, render_tools_block};
 use super::chat::ChatMessage;
 use super::chat::ChatRole;
 
@@ -649,6 +649,16 @@ impl LlamaCppConfig {
     }
 }
 
+/// One generated assistant turn, before the caller decides what to do with it.
+pub(crate) struct GeneratedTurn {
+    /// The assistant message (answer text, reasoning, parsed tool calls).
+    pub message: ChatMessage,
+    /// `<tool_call>` blocks the model wrote that were malformed or cut off and were
+    /// dropped. Their markup is not part of `message`, so without this count a turn
+    /// consisting only of such a block looks like an empty answer.
+    pub unreadable_tool_calls: usize,
+}
+
 /// A llama.cpp context kept between generations, together with the tokens its KV
 /// cache currently holds for sequence 0.
 ///
@@ -865,6 +875,39 @@ impl NativeModel {
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
     ) -> Result<ChatMessage> {
+        Ok(self
+            .chat_turn(
+                messages,
+                #[cfg(feature = "tools")]
+                tools,
+                reasoning_hint,
+                max_think_tokens,
+                stop,
+                sampling,
+            )?
+            .message)
+    }
+
+    /// One blocking generation round, including what could not be parsed from it.
+    ///
+    /// Used by the tool loop, which needs to know about unreadable tool calls; the
+    /// public `chat*` methods return only the message.
+    ///
+    /// # Arguments
+    /// As for [`Self::chat_with_reasoning_stoppable`], with the reasoning mode given as
+    /// its system hint.
+    ///
+    /// # Errors
+    /// Returns `Err` if inference fails or `stop` is set.
+    pub(crate) fn chat_turn(
+        &self,
+        messages: &[ChatMessage],
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
+        max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
+    ) -> Result<GeneratedTurn> {
         let raw = self.generate_raw(
             messages,
             #[cfg(feature = "tools")]
@@ -892,18 +935,21 @@ impl NativeModel {
     /// * `tools` – tools offered for this call, used to type parsed arguments.
     ///
     /// # Returns
-    /// The assistant message with `reasoning` and `tool_calls` filled in where present.
+    /// The assistant message with `reasoning` and `tool_calls` filled in where present,
+    /// and the number of tool-call blocks that could not be parsed.
     fn assemble_message(
         raw: String,
         #[cfg(feature = "tools")] tools: &[Tool],
-    ) -> ChatMessage {
+    ) -> GeneratedTurn {
         #[cfg(feature = "reasoning")]
         let (thinking, answer) = split_thinking(&raw);
         #[cfg(not(feature = "reasoning"))]
         let answer = raw;
 
         #[cfg(feature = "tools")]
-        let (answer, calls) = parse_tool_calls(&answer, tools);
+        let (answer, calls, unreadable_tool_calls) = parse_tool_calls_counting(&answer, tools);
+        #[cfg(not(feature = "tools"))]
+        let unreadable_tool_calls = 0;
 
         #[allow(unused_mut)]
         let mut msg = ChatMessage::assistant(answer);
@@ -915,7 +961,7 @@ impl NativeModel {
         if !calls.is_empty() {
             msg.tool_calls = Some(calls);
         }
-        msg
+        GeneratedTurn { message: msg, unreadable_tool_calls }
     }
 
     /// The system-prompt reasoning hint for the mode this model was loaded with.
@@ -1093,6 +1139,35 @@ impl NativeModel {
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
     ) -> Result<ChatMessage> {
+        Ok(self
+            .chat_stream_turn(
+                messages,
+                on_token,
+                #[cfg(feature = "tools")]
+                tools,
+                reasoning_hint,
+                max_think_tokens,
+                stop,
+                sampling,
+            )?
+            .message)
+    }
+
+    /// Streaming counterpart of [`Self::chat_turn`].
+    ///
+    /// # Errors
+    /// Returns `Err` if inference fails or `stop` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chat_stream_turn(
+        &self,
+        messages: &[ChatMessage],
+        on_token: &mut dyn FnMut(String),
+        #[cfg(feature = "tools")] tools: &[Tool],
+        reasoning_hint: Option<&'static str>,
+        max_think_tokens: u32,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+        sampling: Option<&SamplingOverrides>,
+    ) -> Result<GeneratedTurn> {
         let raw = self.generate_raw_stream(
             messages,
             on_token,

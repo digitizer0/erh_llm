@@ -152,8 +152,23 @@ pub fn render_tool_calls(calls: &[ToolCall]) -> String {
 /// `(text, calls)` – the text with all `<tool_call>` blocks removed and trimmed, and the
 /// parsed calls in order with ids `call_0`, `call_1`, …
 pub fn parse_tool_calls(raw: &str, tools: &[Tool]) -> (String, Vec<ToolCall>) {
+    let (text, calls, _unreadable) = parse_tool_calls_counting(raw, tools);
+    (text, calls)
+}
+
+/// Like [`parse_tool_calls`], but also reports the blocks that had to be dropped.
+///
+/// # Arguments
+/// * `raw`   – the model's answer text (reasoning already removed).
+/// * `tools` – the tools offered to the model, used for argument typing.
+///
+/// # Returns
+/// `(text, calls, unreadable)` – as for [`parse_tool_calls`], plus the number of
+/// `<tool_call>` blocks that were malformed or cut off and therefore yielded no call.
+pub(crate) fn parse_tool_calls_counting(raw: &str, tools: &[Tool]) -> (String, Vec<ToolCall>, usize) {
     let mut text = String::new();
     let mut calls = Vec::new();
+    let mut unreadable = 0;
     let mut rest = raw;
     while let Some(start) = rest.find(TOOL_CALL_OPEN) {
         text.push_str(&rest[..start]);
@@ -162,13 +177,14 @@ pub fn parse_tool_calls(raw: &str, tools: &[Tool]) -> (String, Vec<ToolCall>) {
             Some(end) => (&after[..end], &after[end + TOOL_CALL_CLOSE.len()..]),
             None => (after, ""),
         };
-        if let Some(call) = parse_tool_call_block(block, calls.len(), tools) {
-            calls.push(call);
+        match parse_tool_call_block(block, calls.len(), tools) {
+            Some(call) => calls.push(call),
+            None => unreadable += 1,
         }
         rest = next;
     }
     text.push_str(rest);
-    (text.trim().to_string(), calls)
+    (text.trim().to_string(), calls, unreadable)
 }
 
 /// Parse the body of one `<tool_call>` block (XML or JSON form).
