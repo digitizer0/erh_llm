@@ -484,8 +484,9 @@ impl Query {
     }
 
     /// Measured statistics of the last native generation run by this query: real
-    /// prompt/generated token counts and prefill/decode durations. `None` before the
-    /// first generation, for non-native backends, or after a failed generation.
+    /// prompt/generated token counts and prefill/decode durations, totalled over all
+    /// rounds when the turn ran a tool loop. `None` before the first generation, for
+    /// non-native backends, or after a failed generation.
     #[cfg(feature="native")]
     pub fn last_generation_stats(&self) -> Option<crate::native::model::GenerationStats> {
         *self.gen_stats.lock().unwrap_or_else(|p| p.into_inner())

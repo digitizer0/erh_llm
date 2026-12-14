@@ -213,11 +213,12 @@ impl ToolMode<'_> {
     }
 }
 
-/// Result of a turn: the final assistant message plus the last round's statistics.
+/// Result of a turn: the final assistant message plus the turn's statistics.
 pub(crate) struct TurnReply {
     /// The assistant message (with `tool_calls` only in pass-through mode).
     pub message: ChatMessage,
-    /// Real token counts and timings of the last generation round.
+    /// Real token counts and timings, totalled over every generation round of the turn
+    /// (one round without tools; one per tool round plus the final answer otherwise).
     pub stats: Option<GenerationStats>,
 }
 
@@ -267,7 +268,7 @@ async fn after_round(
     round: usize,
     messages: &mut Vec<ChatMessage>,
 ) -> Result<Option<ChatMessage>> {
-    let GeneratedTurn { message: mut reply, unreadable_tool_calls: unreadable } = turn;
+    let GeneratedTurn { message: mut reply, unreadable_tool_calls: unreadable, .. } = turn;
     #[cfg(feature = "tools")]
     {
         let has_calls = reply.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
@@ -361,7 +362,7 @@ async fn join_stoppable<T>(
 /// * `admission` – gate used to acquire a turn per round.
 ///
 /// # Returns
-/// The final assistant message and the last round's statistics.
+/// The final assistant message and the statistics totalled over all rounds.
 ///
 /// # Errors
 /// Inference errors, [`ErhLlmError::Cancelled`], gate errors, or a failed blocking task.
@@ -378,6 +379,7 @@ pub(crate) async fn chat(
 ) -> Result<TurnReply> {
     #[cfg(feature = "tools")]
     let tools: Vec<Tool> = mode.tools();
+    let mut stats = GenerationStats::default();
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if cancel.load(Ordering::Acquire) {
@@ -410,15 +412,15 @@ pub(crate) async fn chat(
                 Some(&s),
                 Some(&sampling),
             );
-            (reply, m.last_stats())
+            reply
         });
-        let (reply, stats) = join_stoppable(task, &cancel, stop)
+        let reply = join_stoppable(task, &cancel, stop)
             .await
-            .map_err(|e| ErhLlmError::Unknown(e.to_string()))?;
-        let reply = reply?;
+            .map_err(|e| ErhLlmError::Unknown(e.to_string()))??;
+        stats += reply.stats;
 
         if let Some(message) = after_round(&mode, reply, round, &mut messages).await? {
-            return Ok(TurnReply { message, stats });
+            return Ok(TurnReply { message, stats: Some(stats) });
         }
     }
     Err(ErhLlmError::Unknown("tool loop ended without an answer".into()))
@@ -455,6 +457,7 @@ pub(crate) async fn chat_stream(
 ) -> Result<TurnReply> {
     #[cfg(feature = "tools")]
     let tools: Vec<Tool> = mode.tools();
+    let mut stats = GenerationStats::default();
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if cancel.load(Ordering::Acquire) {
@@ -484,13 +487,13 @@ pub(crate) async fn chat_stream(
         } else {
             run()?
         };
-        let stats = model.last_stats();
+        stats += reply.stats;
         drop(turn);
         think.finish(&mut |c| hider.accept(c, &mut *on_chunk));
         hider.finish(&mut *on_chunk);
 
         if let Some(message) = after_round(&mode, reply, round, &mut messages).await? {
-            return Ok(TurnReply { message, stats });
+            return Ok(TurnReply { message, stats: Some(stats) });
         }
     }
     Err(ErhLlmError::Unknown("tool loop ended without an answer".into()))
@@ -579,7 +582,11 @@ mod tests {
     /// A round whose reply is `content` plus `unreadable` dropped tool calls.
     #[cfg(feature = "tools")]
     fn turn(content: &str, unreadable: usize) -> GeneratedTurn {
-        GeneratedTurn { message: ChatMessage::assistant(content), unreadable_tool_calls: unreadable }
+        GeneratedTurn {
+            message: ChatMessage::assistant(content),
+            unreadable_tool_calls: unreadable,
+            stats: GenerationStats::default(),
+        }
     }
 
     /// An unreadable tool call makes the registry loop ask the model again.

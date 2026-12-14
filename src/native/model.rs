@@ -222,6 +222,23 @@ mod sampling_override_tests {
         assert!(!cfg.same_load_settings(&LlamaCppConfig::new("/other.gguf")));
     }
 
+    /// Adding statistics totals every count and duration.
+    #[test]
+    fn stats_add_up() {
+        use std::time::Duration;
+        let round = |p, r, g, ms| GenerationStats {
+            prompt_tokens: p,
+            reused_prompt_tokens: r,
+            generated_tokens: g,
+            prefill: Duration::from_millis(ms),
+            decode: Duration::from_millis(2 * ms),
+        };
+        let mut total = GenerationStats::default();
+        total += round(100, 0, 20, 50);
+        total += round(150, 100, 30, 10);
+        assert_eq!(total, round(250, 100, 50, 60));
+    }
+
     /// A request cap may only lower `max_new_tokens`; zero and absent keep the config value.
     #[test]
     fn max_new_override_only_lowers() {
@@ -413,7 +430,7 @@ pub struct LlamaCppConfig {
 }
 
 
-/// Measured statistics of the most recent native generation.
+/// Measured statistics of a native generation, or of several added together.
 ///
 /// Real tokenizer counts and wall-clock phase timings, so callers (the Ollama
 /// facade's `prompt_eval_count` / `eval_count` / `*_duration`, benchmarks) do not
@@ -457,6 +474,18 @@ pub struct SamplingOverrides {
     /// Cap on generated tokens for this request (lowers, never raises, the
     /// configured `max_new_tokens`; `0` is ignored).
     pub max_new_tokens: Option<u32>,
+}
+
+impl std::ops::AddAssign for GenerationStats {
+    /// Adds another generation's counts and durations, e.g. to total the rounds of a
+    /// tool loop.
+    fn add_assign(&mut self, other: Self) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.reused_prompt_tokens += other.reused_prompt_tokens;
+        self.generated_tokens += other.generated_tokens;
+        self.prefill += other.prefill;
+        self.decode += other.decode;
+    }
 }
 
 impl SamplingOverrides {
@@ -652,6 +681,8 @@ pub(crate) struct GeneratedTurn {
     /// dropped. Their markup is not part of `message`, so without this count a turn
     /// consisting only of such a block looks like an empty answer.
     pub unreadable_tool_calls: usize,
+    /// Token counts and timings of this generation.
+    pub stats: GenerationStats,
 }
 
 /// A llama.cpp context kept between generations, together with the tokens its KV
@@ -718,10 +749,12 @@ pub struct NativeModel {
 }
 
 impl NativeModel {
-    /// Statistics of the most recent completed generation, if any.
+    /// Statistics of the most recent generation, if it completed.
     ///
-    /// Callers that serialize generation (the `Query` gate) should read this right
-    /// after their own call returns, before releasing their turn.
+    /// `None` before the first generation and after one that failed or was cancelled.
+    /// The model is shared, so another request's generation can overwrite this between
+    /// a caller's own call and its read; the tool loop does not rely on it and takes
+    /// each round's statistics from the round itself.
     pub fn last_stats(&self) -> Option<GenerationStats> {
         *self.last_stats.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -903,7 +936,7 @@ impl NativeModel {
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
     ) -> Result<GeneratedTurn> {
-        let raw = self.generate_raw(
+        let (raw, stats) = self.generate_raw(
             messages,
             #[cfg(feature = "tools")]
             tools,
@@ -917,6 +950,7 @@ impl NativeModel {
             raw,
             #[cfg(feature = "tools")]
             tools,
+            stats,
         ))
     }
 
@@ -928,6 +962,7 @@ impl NativeModel {
     /// # Arguments
     /// * `raw`   – the complete generated text.
     /// * `tools` – tools offered for this call, used to type parsed arguments.
+    /// * `stats` – the generation's statistics, passed through to the result.
     ///
     /// # Returns
     /// The assistant message with `reasoning` and `tool_calls` filled in where present,
@@ -935,6 +970,7 @@ impl NativeModel {
     fn assemble_message(
         raw: String,
         #[cfg(feature = "tools")] tools: &[Tool],
+        stats: GenerationStats,
     ) -> GeneratedTurn {
         #[cfg(feature = "reasoning")]
         let (thinking, answer) = split_thinking(&raw);
@@ -956,7 +992,7 @@ impl NativeModel {
         if !calls.is_empty() {
             msg.tool_calls = Some(calls);
         }
-        GeneratedTurn { message: msg, unreadable_tool_calls }
+        GeneratedTurn { message: msg, unreadable_tool_calls, stats }
     }
 
     /// The system-prompt reasoning hint for the mode this model was loaded with.
@@ -1163,7 +1199,7 @@ impl NativeModel {
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
     ) -> Result<GeneratedTurn> {
-        let raw = self.generate_raw_stream(
+        let (raw, stats) = self.generate_raw_stream(
             messages,
             on_token,
             #[cfg(feature = "tools")]
@@ -1178,6 +1214,7 @@ impl NativeModel {
             raw,
             #[cfg(feature = "tools")]
             tools,
+            stats,
         ))
     }
 
@@ -1195,7 +1232,7 @@ impl NativeModel {
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
-    ) -> Result<String> {
+    ) -> Result<(String, GenerationStats)> {
         self.generate_core(
             messages,
             None,
@@ -1360,7 +1397,7 @@ impl NativeModel {
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
-    ) -> Result<String> {
+    ) -> Result<(String, GenerationStats)> {
         self.generate_core(
             messages,
             Some(on_token),
@@ -1385,8 +1422,9 @@ impl NativeModel {
     /// * `sampling`         – per-call sampling overrides.
     ///
     /// # Returns
-    /// The raw generated text. When the prompt prefilled `<think>\n`, the returned text
-    /// (and the stream) start with that tag so downstream think splitters see the block.
+    /// The raw generated text and the generation's statistics. When the prompt prefilled
+    /// `<think>\n`, the returned text (and the stream) start with that tag so downstream
+    /// think splitters see the block.
     ///
     /// # Errors
     /// [`ErhLlmError::ContextExceeded`] when the prompt plus the generation reservation does
@@ -1401,7 +1439,7 @@ impl NativeModel {
         max_think_tokens: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
-    ) -> Result<String> {
+    ) -> Result<(String, GenerationStats)> {
         // Serialize generation: the model has one kept context (see `kv_context`),
         // so only one generation can run at a time. Recovers from lock poisoning
         // (e.g. a panic during a previous generation) rather than bricking the model.
@@ -1411,6 +1449,10 @@ impl NativeModel {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
+
+        // Statistics describe the last *completed* generation: a call that fails or is
+        // cancelled must not leave the previous call's numbers behind as if they were its own.
+        *self.last_stats.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
         // A request cancelled while waiting for the lock must not pay for a prefill.
         if stopped() {
@@ -1491,7 +1533,7 @@ impl NativeModel {
     /// * `sampling`         – per-call sampling overrides.
     ///
     /// # Returns
-    /// The raw generated text.
+    /// The raw generated text and the generation's statistics.
     ///
     /// # Errors
     /// [`ErhLlmError::Cancelled`] or llama.cpp failures.
@@ -1506,7 +1548,7 @@ impl NativeModel {
         max_new: u32,
         stop: Option<&std::sync::atomic::AtomicBool>,
         sampling: Option<&SamplingOverrides>,
-    ) -> Result<String> {
+    ) -> Result<(String, GenerationStats)> {
         use encoding_rs::UTF_8;
 
         let stopped = || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
@@ -1632,14 +1674,15 @@ impl NativeModel {
             }
         }
 
-        *self.last_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(GenerationStats {
+        let stats = GenerationStats {
             prompt_tokens: total as u32,
             reused_prompt_tokens: reused as u32,
             generated_tokens: cached.tokens.len().saturating_sub(total) as u32,
             prefill,
             decode: decode_start.elapsed(),
-        });
-        Ok(generated)
+        };
+        *self.last_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(stats);
+        Ok((generated, stats))
     }
 
     /// Renders and tokenizes the prompt, dropping the oldest turns until it fits.
