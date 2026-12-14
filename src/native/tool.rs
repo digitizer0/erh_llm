@@ -137,8 +137,12 @@ pub fn render_tool_calls(calls: &[ToolCall]) -> String {
 /// Understands the Qwen3.5 XML format (`<tool_call><function=name><parameter=key>value
 /// </parameter></function></tool_call>`) and, as a fallback, the Qwen3-style JSON body
 /// (`<tool_call>{"name":…,"arguments":…}</tool_call>`). Parameter values are typed using the
-/// matching tool's JSON Schema. A call that was cut off (no closing `</function>`) is dropped
-/// rather than executed with partial arguments.
+/// matching tool's JSON Schema.
+///
+/// Models sometimes leave out the closing `</function>` / `</tool_call>`, so a call without
+/// them is still accepted. A call that was visibly cut off is dropped rather than executed
+/// with partial arguments: one that ends inside a parameter value, or one without
+/// `</function>` that lacks a parameter its tool's schema lists as `required`.
 ///
 /// # Arguments
 /// * `raw`   – the model's answer text (reasoning already removed).
@@ -208,13 +212,12 @@ fn parse_tool_call_block(block: &str, index: usize, tools: &[Tool]) -> Option<To
         return None;
     }
     let body_all = &after[name_end + 1..];
-    // An unterminated function (generation cut off) is parsed up to the end.
-    let body = &body_all[..body_all.find(FUNCTION_CLOSE).unwrap_or(body_all.len())];
+    // A function without its closing tag is parsed up to the end (checked below).
+    let function_end = body_all.find(FUNCTION_CLOSE);
+    let body = &body_all[..function_end.unwrap_or(body_all.len())];
 
-    let properties = tools
-        .iter()
-        .find(|t| t.name == name)
-        .and_then(|t| t.parameters.get("properties"));
+    let schema = tools.iter().find(|t| t.name == name).map(|t| &t.parameters);
+    let properties = schema.and_then(|s| s.get("properties"));
 
     let mut args = serde_json::Map::new();
     let mut rest = body;
@@ -232,6 +235,17 @@ fn parse_tool_call_block(block: &str, index: usize, tools: &[Tool]) -> Option<To
         let ty = properties.and_then(|p| p.get(key)).and_then(|p| p.get("type"));
         args.insert(key.to_string(), coerce_argument(raw_value, ty));
         rest = &value_all[value_end + PARAMETER_CLOSE.len()..];
+    }
+
+    // No closing tag and a required parameter missing: generation stopped between two
+    // parameters. Running the tool with half its arguments is worse than not running it.
+    if function_end.is_none() {
+        let required = schema.and_then(|s| s.get("required")).and_then(|r| r.as_array());
+        let complete = required
+            .is_none_or(|r| r.iter().filter_map(|k| k.as_str()).all(|k| args.contains_key(k)));
+        if !complete {
+            return None;
+        }
     }
 
     Some(ToolCall {

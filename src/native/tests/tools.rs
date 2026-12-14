@@ -276,7 +276,7 @@ mod qwen35_format_tests {
 /// Formats ported from the Ullabella facade parser (which is now gone).
 #[cfg(feature = "tools")]
 mod facade_formats {
-    use crate::native::tool::parse_tool_calls;
+    use crate::native::tool::{parse_tool_calls, Tool};
     use serde_json::json;
 
     /// `<name>` form with no arguments (seen leaking into a chat).
@@ -320,6 +320,30 @@ mod facade_formats {
         assert_eq!(text, "Lead.");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "ping");
+    }
+
+    /// A call cut off between two parameters lacks a required one and is dropped; the same
+    /// call with every required parameter present is accepted without its closing tags.
+    #[test]
+    fn unterminated_function_missing_required_parameter_is_dropped() {
+        let tool = Tool::new(
+            "write_file",
+            "Write a file",
+            json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+                "required": ["path", "content"]
+            }),
+        );
+        let cut = "<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n";
+        let (text, calls) = parse_tool_calls(cut, std::slice::from_ref(&tool));
+        assert_eq!(text, "");
+        assert!(calls.is_empty());
+
+        let whole = format!("{cut}<parameter=content>\nhi\n</parameter>\n");
+        let (_, calls) = parse_tool_calls(&whole, &[tool]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments, json!({"path": "a.txt", "content": "hi"}));
     }
 
     /// Native form with untyped parameters parses numbers without a schema? No:
