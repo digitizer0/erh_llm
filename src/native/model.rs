@@ -314,7 +314,7 @@ pub struct LlamaCppConfig {
     /// KV-cache / context window size in tokens.
     pub context_size: u32,
 
-    /// Number of CPU threads used for generation (defaults to 4).
+    /// Number of CPU threads used for prompt evaluation and generation (defaults to 4).
     pub n_threads: u32,
 
     /// Sampling temperature (0.0 = greedy, higher = more creative).
@@ -1141,7 +1141,8 @@ impl NativeModel {
     /// Build the llama.cpp context parameters shared by `generate_raw` and
     /// `generate_raw_stream`.
     ///
-    /// Sets `n_ctx`, `n_threads`, `n_batch` and `offload_kqv` from the model
+    /// Sets `n_ctx`, `n_threads` (for both generation and prompt evaluation),
+    /// `n_batch` and `offload_kqv` from the model
     /// config, then applies the optional KV-cache data types. When the V type
     /// is set to anything other than `F16`/`F32`, flash attention is
     /// force-enabled because llama.cpp does not support a quantized V cache
@@ -1157,6 +1158,9 @@ impl NativeModel {
         let mut params = LlamaContextParams::default()
             .with_n_ctx(std::num::NonZeroU32::new(self.config.context_size))
             .with_n_threads(self.config.n_threads.try_into().unwrap_or(4))
+            // Prompt evaluation has its own thread count in llama.cpp; without this it
+            // stays at llama.cpp's default regardless of `n_threads`.
+            .with_n_threads_batch(self.config.n_threads.try_into().unwrap_or(4))
             .with_n_batch(self.config.n_batch)
             .with_offload_kqv(self.config.offload_kqv);
 
