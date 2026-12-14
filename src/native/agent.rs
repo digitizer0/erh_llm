@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::errors::{ErhLlmError, Result};
 
 use super::chat::ChatMessage;
-use super::model::{GenerationStats, NativeModel, SamplingOverrides};
+use super::model::{GeneratedTurn, GenerationStats, NativeModel, SamplingOverrides};
 use crate::gate::{GenerationGate, GenerationWaiter, Priority};
 use super::reasoning::{ReasoningMode, ThinkStreamFilter, THINK_PREFIX};
 
@@ -25,6 +25,10 @@ use crate::ComponentRegistry;
 pub const MAX_TOOL_ROUNDS: usize = 10;
 
 const TOOL_CALL_OPEN: &str = "<tool_call>";
+
+/// Tool result sent back to the model when its tool call could not be parsed.
+#[cfg(feature = "tools")]
+const UNREADABLE_CALL_FEEDBACK: &str = "Error: your tool call could not be read because it was malformed or cut off. Call the tool again in the exact format, with every required parameter, or answer without calling a tool.";
 
 /// How often the awaiter of a blocking generation round re-checks the caller's cancel
 /// flag (a plain atomic with no wake-up, so it is polled).
@@ -203,36 +207,60 @@ async fn execute_calls(
     }
 }
 
-/// Decides what happens after a round: `Some(reply)` ends the turn, `None` means the
-/// calls were executed and another round follows.
+/// Decides what happens after a round: `Ok(Some(reply))` ends the turn, `Ok(None)` means
+/// another round follows (the calls were executed, or the model was told that its call
+/// could not be read).
 ///
 /// # Arguments
 /// * `mode`     – the turn's tool mode.
-/// * `reply`    – the round's assistant message.
+/// * `turn`     – the round's assistant message and its unreadable tool calls.
 /// * `round`    – zero-based round index.
 /// * `messages` – the conversation; receives the reply and tool results when looping.
+///
+/// # Errors
+/// [`ErhLlmError::NativeError`] when the registry loop ends on a reply that consists only
+/// of an unreadable tool call, so the caller gets a failure instead of an empty answer.
 #[allow(unused_mut, unused_variables)]
 async fn after_round(
     mode: &ToolMode<'_>,
-    mut reply: ChatMessage,
+    turn: GeneratedTurn,
     round: usize,
     messages: &mut Vec<ChatMessage>,
-) -> Option<ChatMessage> {
+) -> Result<Option<ChatMessage>> {
+    let GeneratedTurn { message: mut reply, unreadable_tool_calls: unreadable } = turn;
     #[cfg(feature = "tools")]
     {
+        let has_calls = reply.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+        if unreadable > 0 {
+            log::warn!("Dropped {unreadable} malformed or cut-off tool call(s) from the model's reply");
+        }
         if mode.passes_through() {
-            return Some(reply);
+            return Ok(Some(reply));
         }
         if let Some(components) = mode.registry() {
-            let has_calls = reply.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
             if has_calls && round < MAX_TOOL_ROUNDS {
                 execute_calls(components, reply, messages).await;
-                return None;
+                return Ok(None);
+            }
+            if unreadable > 0 && round < MAX_TOOL_ROUNDS {
+                // Nothing usable was called: tell the model so it can try again
+                // instead of ending the turn on what would be an empty answer.
+                messages.push(reply);
+                messages.push(ChatMessage::tool_result(&ToolResult::new(
+                    "call_0",
+                    UNREADABLE_CALL_FEEDBACK,
+                )));
+                return Ok(None);
+            }
+            if unreadable > 0 && reply.content.trim().is_empty() {
+                return Err(ErhLlmError::NativeError(
+                    "the model's reply was only a malformed or cut-off tool call".into(),
+                ));
             }
         }
         reply.tool_calls = None;
     }
-    Some(reply)
+    Ok(Some(reply))
 }
 
 /// Sets a generation round's stop flag when dropped.
@@ -333,11 +361,11 @@ pub(crate) async fn chat(
         // generation has really stopped, even if this future is dropped meanwhile.
         let task = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            let reply = m.chat_with_reasoning_stoppable(
+            let reply = m.chat_turn(
                 &msgs,
                 #[cfg(feature = "tools")]
                 &round_tools,
-                &r,
+                r.system_hint(),
                 max_think,
                 Some(&s),
                 Some(&sampling),
@@ -349,7 +377,7 @@ pub(crate) async fn chat(
             .map_err(|e| ErhLlmError::Unknown(e.to_string()))?;
         let reply = reply?;
 
-        if let Some(message) = after_round(&mode, reply, round, &mut messages).await {
+        if let Some(message) = after_round(&mode, reply, round, &mut messages).await? {
             return Ok(TurnReply { message, stats });
         }
     }
@@ -400,12 +428,12 @@ pub(crate) async fn chat_stream(
         let mut think = ThinkStreamFilter::new();
         let mut hider = ToolCallStreamFilter::new();
         let mut run = || {
-            model.chat_stream_message_with_reasoning_stoppable(
+            model.chat_stream_turn(
                 &messages,
                 &mut |token| think.push(&token, &mut |c| hider.accept(c, &mut *on_chunk)),
                 #[cfg(feature = "tools")]
                 &round_tools,
-                reasoning,
+                reasoning.system_hint(),
                 max_think,
                 Some(cancel.as_ref()),
                 Some(sampling),
@@ -421,7 +449,7 @@ pub(crate) async fn chat_stream(
         think.finish(&mut |c| hider.accept(c, &mut *on_chunk));
         hider.finish(&mut *on_chunk);
 
-        if let Some(message) = after_round(&mode, reply, round, &mut messages).await {
+        if let Some(message) = after_round(&mode, reply, round, &mut messages).await? {
             return Ok(TurnReply { message, stats });
         }
     }
@@ -475,6 +503,59 @@ mod tests {
         let think = format!("{THINK_PREFIX}hmm");
         let out = run(&[&think, "<tool_call>x", &think]);
         assert_eq!(out, vec![think.clone(), think]);
+    }
+
+    /// A round whose reply is `content` plus `unreadable` dropped tool calls.
+    #[cfg(feature = "tools")]
+    fn turn(content: &str, unreadable: usize) -> GeneratedTurn {
+        GeneratedTurn { message: ChatMessage::assistant(content), unreadable_tool_calls: unreadable }
+    }
+
+    /// An unreadable tool call makes the registry loop ask the model again.
+    #[cfg(feature = "tools")]
+    #[tokio::test]
+    async fn unreadable_call_gets_another_round() {
+        let registry = ComponentRegistry::new();
+        let mode = ToolMode::Registry(Some(&registry));
+        let mut messages = vec![ChatMessage::user("hi")];
+
+        let next = after_round(&mode, turn("", 1), 0, &mut messages).await.unwrap();
+
+        assert!(next.is_none(), "the turn must continue");
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2].role, crate::native::chat::ChatRole::Tool);
+        assert_eq!(messages[2].content, UNREADABLE_CALL_FEEDBACK);
+    }
+
+    /// On the last round an unreadable call with no text is an error, not an empty answer;
+    /// with text the text is the answer.
+    #[cfg(feature = "tools")]
+    #[tokio::test]
+    async fn unreadable_call_on_the_last_round() {
+        let registry = ComponentRegistry::new();
+        let mode = ToolMode::Registry(Some(&registry));
+        let mut messages = Vec::new();
+
+        let empty = after_round(&mode, turn("", 1), MAX_TOOL_ROUNDS, &mut messages).await;
+        assert!(matches!(empty, Err(ErhLlmError::NativeError(_))));
+
+        let text = after_round(&mode, turn("Done.", 1), MAX_TOOL_ROUNDS, &mut messages).await.unwrap();
+        assert_eq!(text.map(|m| m.content).as_deref(), Some("Done."));
+        assert!(messages.is_empty());
+    }
+
+    /// Pass-through hands the reply to the client unchanged; plain replies end the turn.
+    #[cfg(feature = "tools")]
+    #[tokio::test]
+    async fn pass_through_and_plain_replies_end_the_turn() {
+        let mut messages = Vec::new();
+        let pass = ToolMode::PassThrough(Vec::new());
+        assert!(after_round(&pass, turn("", 1), 0, &mut messages).await.unwrap().is_some());
+
+        let registry = ComponentRegistry::new();
+        let mode = ToolMode::Registry(Some(&registry));
+        assert!(after_round(&mode, turn("Answer", 0), 0, &mut messages).await.unwrap().is_some());
+        assert!(messages.is_empty());
     }
 
     /// Stands in for a blocking generation: runs until `stop` is set, then sets `done`.
