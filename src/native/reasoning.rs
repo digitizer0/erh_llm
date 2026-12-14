@@ -203,7 +203,23 @@ impl ThinkStreamFilter {
         self.pending.push_str(token);
         loop {
             let tag = if self.in_think { THINK_CLOSE } else { THINK_OPEN };
-            if let Some(pos) = self.pending.find(tag) {
+            let tag_at = self.pending.find(tag);
+
+            // A closing tag outside a think block: the model kept reasoning after its
+            // block was force-closed and now closes it itself. The text before it has
+            // already been sent as answer text and cannot be taken back, but the tag
+            // itself is markup and is not shown.
+            if !self.in_think
+                && let Some(stray) = self.pending.find(THINK_CLOSE)
+                && tag_at.is_none_or(|open| stray < open)
+            {
+                let before: String = self.pending[..stray].to_string();
+                self.pending = self.pending[stray + THINK_CLOSE.len()..].to_string();
+                self.emit_text(before, emit);
+                continue;
+            }
+
+            if let Some(pos) = tag_at {
                 let before: String = self.pending[..pos].to_string();
                 self.pending = self.pending[pos + tag.len()..].to_string();
                 self.emit_text(before, emit);
@@ -211,13 +227,21 @@ impl ThinkStreamFilter {
                 continue;
             }
 
-            // Hold back the longest tail that could still grow into `tag`.
-            // The tag is ASCII, so a matching tail always starts on a char boundary.
-            let max_hold = (tag.len() - 1).min(self.pending.len());
-            let hold = (1..=max_hold)
-                .rev()
-                .find(|&k| self.pending.ends_with(&tag[..k]))
-                .unwrap_or(0);
+            // Hold back the longest tail that could still grow into a tag (either tag
+            // when outside a block). The tags are ASCII, so a matching tail always
+            // starts on a char boundary.
+            let tail_of = |tag: &str| {
+                let max_hold = (tag.len() - 1).min(self.pending.len());
+                (1..=max_hold)
+                    .rev()
+                    .find(|&k| self.pending.ends_with(&tag[..k]))
+                    .unwrap_or(0)
+            };
+            let hold = if self.in_think {
+                tail_of(THINK_CLOSE)
+            } else {
+                tail_of(THINK_OPEN).max(tail_of(THINK_CLOSE))
+            };
             let split = self.pending.len() - hold;
             let ready: String = self.pending[..split].to_string();
             self.pending = self.pending[split..].to_string();
@@ -257,8 +281,13 @@ impl ThinkStreamFilter {
 ///
 /// Handles the shapes generation can produce: one block before the answer; several
 /// blocks (a force-closed block that the model re-opened); a `</think>` without an
-/// opening tag (template-prefilled reasoning: everything before it is reasoning); and an
-/// unclosed `<think>` (generation stopped mid-reasoning: the rest is reasoning).
+/// opening tag; and an unclosed `<think>` (generation stopped mid-reasoning: the rest is
+/// reasoning).
+///
+/// A `</think>` without an opening tag marks the text before it, back to the previous
+/// block or the start, as reasoning. That covers template-prefilled reasoning, and a
+/// model that went on reasoning after its block was force-closed by the think budget
+/// and then closed it itself.
 ///
 /// # Returns
 /// `(thinking, answer)` where `thinking` joins all reasoning blocks (if any) and
@@ -268,26 +297,30 @@ pub fn split_thinking(response: &str) -> (Option<String>, String) {
     let mut answer = String::new();
     let mut rest = response;
 
-    // Prefilled reasoning: a close tag that comes before any open tag.
-    if let Some(end) = rest.find(THINK_CLOSE)
-        && rest.find(THINK_OPEN).is_none_or(|start| end < start)
-    {
-        thinking.push(rest[..end].trim().to_string());
-        rest = &rest[end + THINK_CLOSE.len()..];
-    }
-
-    while let Some(start) = rest.find(THINK_OPEN) {
-        answer.push_str(&rest[..start]);
-        let inner = &rest[start + THINK_OPEN.len()..];
-        match inner.find(THINK_CLOSE) {
-            Some(end) => {
-                thinking.push(inner[..end].trim().to_string());
-                rest = &inner[end + THINK_CLOSE.len()..];
+    loop {
+        let open = rest.find(THINK_OPEN);
+        let close = rest.find(THINK_CLOSE);
+        match (open, close) {
+            // A close tag with no open tag before it: what precedes it is reasoning.
+            (open, Some(end)) if open.is_none_or(|start| end < start) => {
+                thinking.push(rest[..end].trim().to_string());
+                rest = &rest[end + THINK_CLOSE.len()..];
             }
-            None => {
-                thinking.push(inner.trim().to_string());
-                rest = "";
+            (Some(start), _) => {
+                answer.push_str(&rest[..start]);
+                let inner = &rest[start + THINK_OPEN.len()..];
+                match inner.find(THINK_CLOSE) {
+                    Some(end) => {
+                        thinking.push(inner[..end].trim().to_string());
+                        rest = &inner[end + THINK_CLOSE.len()..];
+                    }
+                    None => {
+                        thinking.push(inner.trim().to_string());
+                        rest = "";
+                    }
+                }
             }
+            _ => break,
         }
     }
     answer.push_str(rest);
@@ -334,6 +367,15 @@ mod split_thinking_tests {
         assert_eq!(a, "One Two");
     }
 
+    /// Reasoning continued after a forced close, then closed by the model, is reasoning.
+    #[test]
+    fn reasoning_after_a_forced_close() {
+        assert_eq!(
+            split_thinking("<think>a</think> still thinking\n</think>\n\nAnswer"),
+            (Some("a\n\nstill thinking".to_string()), "Answer".to_string())
+        );
+    }
+
     /// An unclosed block is reasoning, not answer.
     #[test]
     fn unclosed_block() {
@@ -341,5 +383,41 @@ mod split_thinking_tests {
             split_thinking("<think>still thinking"),
             (Some("still thinking".to_string()), String::new())
         );
+    }
+}
+
+#[cfg(test)]
+mod think_stream_filter_tests {
+    use super::{ThinkStreamFilter, THINK_PREFIX};
+
+    /// Feeds `chunks` through the filter and returns everything that was emitted.
+    fn run(chunks: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut f = ThinkStreamFilter::new();
+        for c in chunks {
+            f.push(c, &mut |s| out.push(s));
+        }
+        f.finish(&mut |s| out.push(s));
+        out
+    }
+
+    /// A closing tag outside a block is never shown, also when split across tokens.
+    #[test]
+    fn stray_close_tag_is_hidden() {
+        let out = run(&["<think>a</think>", "more", " </thi", "nk>", "Answer"]);
+        assert_eq!(out, vec![format!("{THINK_PREFIX}a"), "more".to_string(), " ".to_string(), "Answer".to_string()]);
+    }
+
+    /// A partial closing tag that never completes is still emitted as text.
+    #[test]
+    fn dangling_partial_close_tag_is_text() {
+        assert_eq!(run(&["a </thi"]).concat(), "a </thi");
+    }
+
+    /// A stray close followed by a real block: the block is still reasoning.
+    #[test]
+    fn stray_close_then_block() {
+        let out = run(&["x</think>y<think>z</think>w"]);
+        assert_eq!(out, vec!["x".to_string(), "y".to_string(), format!("{THINK_PREFIX}z"), "w".to_string()]);
     }
 }
