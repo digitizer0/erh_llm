@@ -1771,6 +1771,7 @@ impl NativeModel {
 
     /// Like [`Self::build_prompt`], but appends `reasoning_hint` (e.g. `/think` or
     /// `/no_think`) to the system message instead of the model's configured one.
+    /// A conversation without a system message gets a leading system turn for the hint.
     ///
     /// # Arguments
     /// * `messages`       – the conversation to render.
@@ -1782,106 +1783,180 @@ impl NativeModel {
         #[cfg(feature = "tools")] tools: &[Tool],
         reasoning_hint: Option<&'static str>,
     ) -> Result<String> {
-        let mut prompt = String::new();
-
-        // Qwen3.5 tool definitions (XML calling convention) go first in the system turn.
-        #[cfg(feature = "tools")]
-        let tools_block = if tools.is_empty() {
-            String::new()
-        } else {
-            neutralize_control_tokens(&render_tools_block(tools))
-        };
-        #[cfg(not(feature = "tools"))]
-        let tools_block = String::new();
-
-        // Without a system message the tools still need a system turn of their own.
-        if !tools_block.is_empty() && messages.first().is_none_or(|m| m.role != ChatRole::System) {
-            prompt.push_str(&format!("<|im_start|>system\n{tools_block}<|im_end|>\n"));
-        }
-
-        // Assistant turns after the last user query carry their think block (Qwen3.5 template).
-        #[cfg(feature = "tools")]
-        let last_user = messages.iter().rposition(|m| m.role == ChatRole::User);
-
-        let mut i = 0;
-        while i < messages.len() {
-            let msg = &messages[i];
-
-            // Consecutive tool results share one `user` turn of `<tool_response>` blocks.
-            if msg.role == ChatRole::Tool {
-                prompt.push_str("<|im_start|>user");
-                while i < messages.len() && messages[i].role == ChatRole::Tool {
-                    prompt.push_str("\n<tool_response>\n");
-                    prompt.push_str(&neutralize_control_tokens(messages[i].content.trim()));
-                    prompt.push_str("\n</tool_response>");
-                    i += 1;
-                }
-                prompt.push_str("<|im_end|>\n");
-                continue;
-            }
-
-            let role_str = match msg.role {
-                ChatRole::System => "system",
-                ChatRole::User => "user",
-                ChatRole::Assistant => "assistant",
-                ChatRole::Tool => "tool",
-            };
-            let mut content = neutralize_control_tokens(&msg.content);
-
-            // Tool definitions precede the first system message's own text; the reasoning
-            // hint is appended to every system message.
-            if msg.role == ChatRole::System {
-                if i == 0 && !tools_block.is_empty() {
-                    content = if content.trim().is_empty() {
-                        tools_block.clone()
-                    } else {
-                        format!("{tools_block}\n\n{}", content.trim())
-                    };
-                }
-
-                if let Some(hint) = reasoning_hint {
-                    content.push('\n');
-                    content.push_str(hint);
-                }
-            }
-
-            // Re-render the assistant's earlier tool calls in the XML format it was trained on.
+        Ok(render_prompt(
+            messages,
             #[cfg(feature = "tools")]
-            if msg.role == ChatRole::Assistant {
-                if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
-                    let had_text = !content.trim().is_empty();
-                    if last_user.is_none_or(|u| i > u) {
-                        #[cfg(feature = "reasoning")]
-                        let reasoning = msg.reasoning.clone().unwrap_or_default();
-                        #[cfg(not(feature = "reasoning"))]
-                        let reasoning = String::new();
-                        content = format!(
-                            "<think>\n{}\n</think>\n\n{}",
-                            neutralize_control_tokens(reasoning.trim()),
-                            content.trim()
-                        );
-                    }
-                    if had_text {
-                        content.push_str("\n\n");
-                    }
-                    content.push_str(&neutralize_control_tokens(&render_tool_calls(calls)));
-                }
-            }
+            tools,
+            reasoning_hint,
+            self.think_prefill,
+        ))
+    }
+}
 
-            prompt.push_str(&format!(
-                "<|im_start|>{role_str}\n{content}<|im_end|>\n"
-            ));
-            i += 1;
+/// Renders a conversation as a ChatML prompt ending in the open assistant turn.
+///
+/// # Arguments
+/// * `messages`       – the conversation to render.
+/// * `tools`          – tool definitions to expose (ignored without the `tools` feature).
+/// * `reasoning_hint` – system-prompt snippet selecting the reasoning mode, if any.
+/// * `think_prefill`  – whether the model's chat template opens the think block itself.
+///
+/// # Returns
+/// The prompt string.
+pub(crate) fn render_prompt(
+    messages: &[ChatMessage],
+    #[cfg(feature = "tools")] tools: &[Tool],
+    reasoning_hint: Option<&'static str>,
+    think_prefill: bool,
+) -> String {
+    let mut prompt = String::new();
+
+    // Qwen3.5 tool definitions (XML calling convention) go first in the system turn.
+    #[cfg(feature = "tools")]
+    let tools_block = if tools.is_empty() {
+        String::new()
+    } else {
+        neutralize_control_tokens(&render_tools_block(tools))
+    };
+    #[cfg(not(feature = "tools"))]
+    let tools_block = String::new();
+
+    // The reasoning hint is appended to system messages. A conversation without any
+    // would silently lose it (`ReasoningMode::Enabled` doing nothing), so it then
+    // goes into a leading system turn, next to the tool definitions if there are any.
+    let orphan_hint = reasoning_hint.filter(|_| messages.iter().all(|m| m.role != ChatRole::System));
+
+    // Without a leading system message the tools still need a system turn of their own.
+    if !tools_block.is_empty() && messages.first().is_none_or(|m| m.role != ChatRole::System) {
+        prompt.push_str(&format!("<|im_start|>system\n{tools_block}"));
+        if let Some(hint) = orphan_hint {
+            prompt.push('\n');
+            prompt.push_str(hint);
+        }
+        prompt.push_str("<|im_end|>\n");
+    } else if let Some(hint) = orphan_hint {
+        prompt.push_str(&format!("<|im_start|>system\n{hint}<|im_end|>\n"));
+    }
+
+    // Assistant turns after the last user query carry their think block (Qwen3.5 template).
+    #[cfg(feature = "tools")]
+    let last_user = messages.iter().rposition(|m| m.role == ChatRole::User);
+
+    let mut i = 0;
+    while i < messages.len() {
+        let msg = &messages[i];
+
+        // Consecutive tool results share one `user` turn of `<tool_response>` blocks.
+        if msg.role == ChatRole::Tool {
+            prompt.push_str("<|im_start|>user");
+            while i < messages.len() && messages[i].role == ChatRole::Tool {
+                prompt.push_str("\n<tool_response>\n");
+                prompt.push_str(&neutralize_control_tokens(messages[i].content.trim()));
+                prompt.push_str("\n</tool_response>");
+                i += 1;
+            }
+            prompt.push_str("<|im_end|>\n");
+            continue;
         }
 
-        // Final assistant turn marker to start generation.
-        prompt.push_str("<|im_start|>assistant\n");
+        let role_str = match msg.role {
+            ChatRole::System => "system",
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "tool",
+        };
+        let mut content = neutralize_control_tokens(&msg.content);
 
-        // Qwen3.5 ignores the Qwen3-era `/no_think` system hint and keeps reasoning (hundreds
-        // of hidden tokens even for a one-line answer). Its chat template disables thinking by
-        // opening the assistant turn with an already-closed, empty think block, so do the same
-        // when reasoning is explicitly disabled (`ReasoningMode::Disabled` -> "/no_think").
-        prompt.push_str(generation_prefix(reasoning_hint, self.think_prefill));
-        Ok(prompt)
+        // Tool definitions precede the first system message's own text; the reasoning
+        // hint is appended to every system message.
+        if msg.role == ChatRole::System {
+            if i == 0 && !tools_block.is_empty() {
+                content = if content.trim().is_empty() {
+                    tools_block.clone()
+                } else {
+                    format!("{tools_block}\n\n{}", content.trim())
+                };
+            }
+
+            if let Some(hint) = reasoning_hint {
+                content.push('\n');
+                content.push_str(hint);
+            }
+        }
+
+        // Re-render the assistant's earlier tool calls in the XML format it was trained on.
+        #[cfg(feature = "tools")]
+        if msg.role == ChatRole::Assistant {
+            if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                let had_text = !content.trim().is_empty();
+                if last_user.is_none_or(|u| i > u) {
+                    #[cfg(feature = "reasoning")]
+                    let reasoning = msg.reasoning.clone().unwrap_or_default();
+                    #[cfg(not(feature = "reasoning"))]
+                    let reasoning = String::new();
+                    content = format!(
+                        "<think>\n{}\n</think>\n\n{}",
+                        neutralize_control_tokens(reasoning.trim()),
+                        content.trim()
+                    );
+                }
+                if had_text {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&neutralize_control_tokens(&render_tool_calls(calls)));
+            }
+        }
+
+        prompt.push_str(&format!(
+            "<|im_start|>{role_str}\n{content}<|im_end|>\n"
+        ));
+        i += 1;
+    }
+
+    // Final assistant turn marker to start generation.
+    prompt.push_str("<|im_start|>assistant\n");
+
+    // Qwen3.5 ignores the Qwen3-era `/no_think` system hint and keeps reasoning (hundreds
+    // of hidden tokens even for a one-line answer). Its chat template disables thinking by
+    // opening the assistant turn with an already-closed, empty think block, so do the same
+    // when reasoning is explicitly disabled (`ReasoningMode::Disabled` -> "/no_think").
+    prompt.push_str(generation_prefix(reasoning_hint, think_prefill));
+    prompt
+}
+
+#[cfg(all(test, feature = "tools"))]
+mod render_prompt_tests {
+    use super::*;
+
+    /// Without a system message the hint gets a system turn of its own.
+    #[test]
+    fn hint_without_system_message() {
+        let prompt = render_prompt(&[ChatMessage::user("hi")], &[], Some("/think"), false);
+        assert!(prompt.starts_with("<|im_start|>system\n/think<|im_end|>\n<|im_start|>user\nhi"));
+    }
+
+    /// With tools but no system message the hint follows the tool definitions.
+    #[test]
+    fn hint_shares_the_tools_turn() {
+        let tool = Tool::new("ping", "Ping", serde_json::json!({"type": "object"}));
+        let prompt = render_prompt(&[ChatMessage::user("hi")], &[tool], Some("/no_think"), false);
+        assert_eq!(prompt.matches("<|im_start|>system").count(), 1);
+        assert!(prompt.contains("</IMPORTANT>\n/no_think<|im_end|>\n<|im_start|>user"));
+    }
+
+    /// A system message carries the hint itself; no extra turn and no duplicate.
+    #[test]
+    fn hint_with_system_message_is_unchanged() {
+        let messages = [ChatMessage::system("Be brief."), ChatMessage::user("hi")];
+        let prompt = render_prompt(&messages, &[], Some("/think"), false);
+        assert!(prompt.starts_with("<|im_start|>system\nBe brief.\n/think<|im_end|>\n"));
+        assert_eq!(prompt.matches("/think").count(), 1);
+    }
+
+    /// No hint and no system message: the prompt starts with the first message.
+    #[test]
+    fn no_hint_adds_no_system_turn() {
+        let prompt = render_prompt(&[ChatMessage::user("hi")], &[], None, false);
+        assert!(prompt.starts_with("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"));
     }
 }
