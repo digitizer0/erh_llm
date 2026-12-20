@@ -16,6 +16,8 @@ pub use llama_cpp_2::context::params::KvCacheType;
 
 /// System hint produced by `ReasoningMode::Disabled`.
 const NO_THINK_HINT: &str = "/no_think";
+/// System hint produced by `ReasoningMode::Enabled`.
+const THINK_HINT: &str = "/think";
 /// An already-closed, empty reasoning block; placed after the assistant marker it makes
 /// Qwen3.5-style models skip the thinking step.
 const EMPTY_THINK_BLOCK: &str = "<think>\n\n</think>\n\n";
@@ -32,11 +34,13 @@ const THINK_PREFILL: &str = "<think>\n";
 ///
 /// # Returns
 /// An empty think block when reasoning is explicitly disabled (`/no_think`); an open
-/// `<think>\n` when the template prefills it; otherwise an empty string.
+/// `<think>\n` when reasoning is explicitly enabled (`/think`) or the template prefills
+/// it; otherwise an empty string. Qwen3.5 ignores both soft-switch hints, so the
+/// explicit modes are enforced through the prefix rather than left to the model.
 fn generation_prefix(reasoning_hint: Option<&str>, think_prefill: bool) -> &'static str {
     if reasoning_hint == Some(NO_THINK_HINT) {
         EMPTY_THINK_BLOCK
-    } else if think_prefill {
+    } else if think_prefill || reasoning_hint == Some(THINK_HINT) {
         THINK_PREFILL
     } else {
         ""
@@ -215,11 +219,12 @@ mod control_token_tests {
 mod generation_prefix_tests {
     use super::*;
 
-    /// Disabling reasoning pre-fills an empty think block; other modes add nothing.
+    /// Explicit modes are enforced by the prefix (Qwen3.5 ignores the soft-switch
+    /// hints): disabled closes an empty block, enabled opens one, Auto adds nothing.
     #[test]
-    fn only_disabled_reasoning_prefills_empty_think_block() {
+    fn explicit_reasoning_modes_set_the_prefix() {
         assert_eq!(generation_prefix(Some("/no_think"), false), "<think>\n\n</think>\n\n");
-        assert_eq!(generation_prefix(Some("/think"), false), "");
+        assert_eq!(generation_prefix(Some("/think"), false), "<think>\n");
         assert_eq!(generation_prefix(None, false), "");
     }
 
